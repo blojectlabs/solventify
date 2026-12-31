@@ -69,7 +69,7 @@ button {
     height: auto;
 }
 
-.home-solventify{
+.home-solventify {
     text-decoration: none;
 }
 
@@ -1849,6 +1849,42 @@ p {
 
 .book-modal .modal-actions {
     margin: 0;
+}
+
+
+/* Address book file actions */
+.book-file-action {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    min-width: 118px;
+}
+
+.book-file-action .sv-select,
+.book-file-action .sv-select-trigger {
+    min-height: 42px;
+    padding-left: 35px;
+    color: var(--ink);
+    font-size: 13px;
+    font-weight: 600;
+    border-radius: 8px;
+    width: 100%;
+}
+
+.book-file-action .book-file-icon {
+    position: absolute;
+    left: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 17px;
+    height: 17px;
+    color: var(--ink);
+    pointer-events: none;
+    z-index: 1;
+}
+
+.book-file-action:has(select:disabled) .book-file-icon {
+    opacity: .45;
 }
 
 .bulk-modal {
@@ -5895,4 +5931,6 @@ html.solventify-loading {
     }
 }
 
-#root { display: contents; }
+#root {
+    display: contents;
+}

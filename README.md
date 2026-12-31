@@ -53,7 +53,6 @@ src/
   App.tsx          React application composition
   main.tsx         Client entry point
 tests/             Domain unit tests
-docs/              Migration and asset instructions
 ```
 
 ## Assets

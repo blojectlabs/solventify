@@ -66,4 +66,4 @@ The frontend is public. Keep private RPC credentials, backend secrets, private k
 
 No software license was selected as part of this migration. Repository visibility does not grant an open-source license.
 
-[Migration notes](docs/MIGRATION.md) · [Bloject](https://bloject.com) · [Solventify](https://solventify.bloject.app/)
+[Bloject](https://bloject.com) - [Solventify](https://solventify.bloject.app/)

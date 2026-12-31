@@ -65,12 +65,58 @@ export function AddressesPage() {
               </svg>
               {" Sync"}
             </button>
-            <button type="button" className="btn" id="bookExport">
-              <svg className="svg-icon">
+            <div className="book-file-action">
+              <svg
+                className="svg-icon book-file-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 16V3" />
+                <path d="m7 8 5-5 5 5" />
+                <path d="M4 16v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4" />
+              </svg>
+
+              <select
+                className="sv-select"
+                id="bookImport"
+                defaultValue=""
+                aria-label="Import addresses"
+              >
+                <option value="" disabled>Import</option>
+                <option value="json">Import from JSON</option>
+                <option value="csv">Import from CSV</option>
+              </select>
+            </div>
+
+            <div className="book-file-action">
+              <svg className="svg-icon book-file-icon" aria-hidden="true">
                 <use href="#sv-download" />
               </svg>
-              {" Export"}
-            </button>
+
+              <select
+                className="sv-select"
+                id="bookExport"
+                defaultValue=""
+                aria-label="Export addresses"
+                disabled
+              >
+                <option value="" disabled>Export</option>
+                <option value="json">Export as JSON</option>
+                <option value="csv">Export as CSV</option>
+              </select>
+            </div>
+
+            <input
+              type="file"
+              id="bookImportFile"
+              accept=".json,.csv,application/json,text/csv"
+              hidden
+            />
             <details className="book-menu" id="bookAddMenu">
               <summary className="btn btn-primary">
                 <svg className="svg-icon">
@@ -141,7 +187,7 @@ export function AddressesPage() {
           </button>
         </div>
       </div>
-      <p className="book-note" style={{"marginTop": "14px"}}>{"Addresses and settings are stored in this browser. The allowlist is a local restriction; it does not change your wallet permissions"}</p>
+      <p className="book-note" style={{ "marginTop": "14px" }}>{"Addresses and settings are stored in this browser. The allowlist is a local restriction; it does not change your wallet permissions"}</p>
     </section>
   )
 }

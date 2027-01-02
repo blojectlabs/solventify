@@ -1,0 +1,20 @@
+.security-pref-row { display:flex; justify-content:space-between; align-items:center; gap:14px; padding:15px 0; border-bottom:1px solid var(--line,#e4e9e6); }
+.security-pref-row strong { display:block; font-weight:600; font-size:.92rem; }
+.security-pref-row small { display:block; margin-top:4px; color:var(--muted,#69766f); line-height:1.45; }
+.security-pref-row input[type=checkbox] { flex:none; width:19px; height:19px; accent-color:var(--ink,#14251f); cursor:pointer; }
+.security-pref-row select,.security-pref-row .sv-select-wrap { max-width:155px; flex-shrink:0; }
+.security-session-warning { position:fixed; z-index:980; left:50%; bottom:24px; transform:translateX(-50%); display:flex; align-items:center; gap:22px; width:min(740px,calc(100% - 32px)); padding:18px 22px; background:#fff; border:1px solid #e7d7ae; border-radius:16px; box-shadow:0 12px 40px #14251f26; color:#14251f; }
+.security-session-warning[hidden],.security-legacy[hidden] { display:none!important; }
+.security-session-warning strong { font-size:1.05rem; color:#8c6419; }
+.security-session-warning p { font-size:.86rem; line-height:1.45; margin:6px 0 0; }
+.security-session-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-left:auto; flex-shrink:0; }
+.security-activity-head { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.security-activity { max-height:380px; overflow:auto; }
+.security-event { display:grid; grid-template-columns:1fr auto; gap:5px 10px; padding:12px 0; border-bottom:1px solid var(--line,#e4e9e6); }
+.security-event time,.security-event p { color:var(--muted,#69766f); font-size:.82rem; }
+.security-event p { margin:0; grid-column:1/-1; }
+.security-event[data-tone=warning] strong { color:#916116; }
+.security-legacy { padding:15px; border:1px solid var(--line,#e4e9e6); border-radius:12px; margin-top:12px; }
+.security-legacy h3 { font-size:1rem; margin:0 0 7px; }
+.security-legacy p { font-size:.85rem; margin:0 0 12px; line-height:1.5; }
+@media(max-width:680px) { .security-session-warning { bottom:12px; align-items:flex-start; flex-direction:column; gap:12px; padding:16px; } .security-session-actions { margin:0; width:100%; } .security-session-actions .btn { flex:1; } .security-pref-row { gap:10px; } }

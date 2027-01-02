@@ -43,9 +43,9 @@ export function IconSprite() {
           <path d="m6 9 6 6 6-6" />
         </symbol>
         <symbol id="sv-solana" viewBox="0 0 24 24">
-          <path fill="#9bf3d1" d="M5 4h16l-3.5 4H1.5z" />
-          <path fill="#b598f8" d="M5 10h16l-3.5-4H1.5z" transform="translate(0 3)" />
-          <path fill="#9bf3d1" d="M5 16h16l-3.5 4H1.5z" />
+          <path fill="#ffffff" d="M5 4h16l-3.5 4H1.5z" />
+          <path fill="#ffffff" d="M5 10h16l-3.5-4H1.5z" transform="translate(0 3)" />
+          <path fill="#ffffff" d="M5 16h16l-3.5 4H1.5z" />
         </symbol>
         <symbol id="sv-usdc" viewBox="0 0 24 24">
           <circle cx="12" cy="12" r="8.7" fill="none" stroke="currentColor" strokeWidth="1.4" strokeDasharray="20 7 20 8" />

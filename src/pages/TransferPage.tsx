@@ -50,9 +50,7 @@ export function TransferPage() {
             </div>
             <div className="asset-control">
               <div className="asset-icon" id="assetIcon">
-                <svg className="svg-icon" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                  <use href="#sv-solana" />
-                </svg>
+                <img className="icon-page" src="images/solana.png" alt="" />
               </div>
               <select className="sv-select" id="asset" aria-label="Asset to transfer" defaultValue="SOL">
                 <option value="SOL">{"Solana (SOL)"}</option>

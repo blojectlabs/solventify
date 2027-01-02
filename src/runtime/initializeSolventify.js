@@ -1,5 +1,22 @@
 import { APP_CONFIG, networkName } from '../config/app'
 import { INTEGRATION } from '../config/integration'
+import { setupAddressBookSync } from './addressBookSyncBridge'
+import { createIdleSession } from '../services/solventifyIdleSession'
+import { confirmAction } from '../services/solventifyConfirm'
+import { connectMessageWallet, disconnectMessageWallet, walletSigner, releaseStandardConnection } from '../services/solventifyMessageWallet'
+import { SECURITY_CONFIG, getSecurityPreferences, saveSecurityPreferences } from '../config/security'
+import { createWalletMonitor, injectedProvider } from '../services/solventifyWalletMonitor'
+import { normalizeWalletError, walletIssue, WalletOperationError } from '../services/solventifyWalletErrors'
+import { createScopedBookStorage, emptyBook } from '../services/solventifyAddressStorage'
+import { createTransactionGuard } from '../services/solventifyTransactionGuard'
+import { createSecurityActivity } from '../services/solventifySecurityActivity'
+import { validateAddressFields } from '../services/solventifyValidation'
+import { createFormValidation } from '../services/solventifyFormValidation'
+import { parseAddressImport, planAddressImport, applyAddressImport, BOOK_FILE_BYTES as IMPORT_MAX_BYTES, BOOK_MAX_CONTACTS as IMPORT_MAX_CONTACTS } from '../services/solventifyAddressImport'
+import { reviewAddressImport } from '../services/solventifyImportReview'
+import { validateAmountEdit, validateTransferFields, MAX_BASE_UNITS } from '../services/solventifyTransferValidation'
+import '../styles/fieldValidation.css'
+import '../components/AddressBookSyncModal.css'
 import { validAddress } from '../domain/address'
 import { units as parseUnits, amountString as formatUnits, normalizeAmountDraft, amountModelValue } from '../domain/amounts'
 
@@ -36,7 +53,21 @@ export function initializeSolventify() {
     let rpcState = 'notConfigured', rpcRequestVersion = 0, rpcController = null;
     const decimals = Object.fromEntries(Object.entries(APP_CONFIG.assets).map(([asset, settings]) => [asset, settings.decimals]));
     const balances = Object.fromEntries(Object.keys(APP_CONFIG.assets).map(asset => [asset, null]));
+    const WALLET_KEY = 'solventify.wallet.v1';
+    const WALLET_NAMES = ['Phantom', 'Solflare', 'Backpack'];
     let wallet = null, walletAddress = null, valuationUsd = null, walletBusy = false, accountLoadVersion = 0;
+    let bookSyncBridge = null;
+    let addressRegistrationSession = null, bulkRegistrationSession = null, importRegistrationSession = null, importFormat = '';
+    let controllerDisposed = false;
+    let idleSession = null, walletOperationVersion = 0, walletMonitor = null;
+    let securityPreferences = getSecurityPreferences();
+    const securityActivity = createSecurityActivity();
+    const transferGuard = createTransactionGuard(SECURITY_CONFIG.reviewLifetimeMs);
+    const bookStore = createScopedBookStorage({
+        getItem: key => window.localStorage.getItem(key),
+        setItem: (key, value) => window.localStorage.setItem(key, value)
+    });
+    let bookLifecycle = new AbortController();
     let rows = [{ address: '', amount: '' }], history = [], pending = null, focusBefore = null;
     const networkLabel = () => 'Solana - ' + networkName();
     const hasBalance = asset => typeof balances[asset] === 'bigint';
@@ -242,6 +273,8 @@ export function initializeSolventify() {
 
     // Local security diagnostics
     function renderSecurity() {
+        renderSecurityPreferences();
+        renderSecurityActivity();
         const https = location.protocol === 'https:';
         const online = navigator.onLine;
         const entries = transferEntries();
@@ -254,6 +287,8 @@ export function initializeSolventify() {
         const listDenied = bookState.enabled && addresses.some(r => !addressAllowed(r.address, r.asset));
         const allComplete = filled.length > 0 && filled.length === entries.length && filled.every(r => r.address && r.amount);
         const checks = [
+            ["Scoped address storage", !wallet ? "na" : bookStore.current() ? "ok" : "bad", !wallet ? "Not connected" : bookStore.current() ? "Ready" : "Unavailable", "Local contacts and allowlist belong to the connected wallet and network"],
+            ["Transfer submission", "na", "Not integrated", "Real fee estimation, exact transaction simulation, signing and confirmation are not enabled"],
             ["HTTPS connection", https ? 'ok' : 'warn', https ? "HTTPS active" : "No HTTPS", https ? "The page is served over HTTPS" : "A local file or HTTP page cannot verify an HTTPS connection"],
             ["Browser connection", online ? 'ok' : 'bad', online ? "Online" : "Offline", online ? "The browser reports a connection; this does not verify the RPC" : "The browser reports no connection"],
             ['Wallet', wallet && walletAddress ? 'ok' : 'na', wallet && walletAddress ? "Connected" : "Not connected", wallet && walletAddress ? wallet + " returned a valid public address" : "No wallet is connected"],
@@ -305,6 +340,33 @@ export function initializeSolventify() {
     const currentDraft = () => drafts[transferMode];
     const rowToken = r => transferMode === 'oneMany' ? token() : r.asset;
     const rowAddress = r => transferMode === 'manyOne' ? currentDraft().recipient.address : r.address;
+    const transferFieldIds = new WeakMap(), rejectedAmounts = new WeakMap();
+    let transferFieldSequence = 0;
+    function transferFieldName(row, kind) {
+        if (!transferFieldIds.has(row)) transferFieldIds.set(row, ++transferFieldSequence);
+        return 'transfer-' + transferFieldIds.get(row) + '-' + kind;
+    }
+    function transferFormErrors() {
+        const shared = transferMode === 'manyOne';
+        return validateTransferFields(rows.map(row => ({
+            asset: rowToken(row), address: rowAddress(row), amount: row.amount,
+            assetField: transferMode === 'oneMany' ? 'transfer-global-asset' : transferFieldName(row, 'asset'),
+            addressField: transferFieldName(shared ? currentDraft().recipient : row, 'address'),
+            amountField: transferFieldName(row, 'amount'),
+            rejectedAmount: rejectedAmounts.get(row)
+        })), { assets: APP_CONFIG.assets, balances, book: bookState, sharedRecipient: shared });
+    }
+    const transferValidation = createFormValidation({
+        root: $('send'),
+        fields: () => [...$('send').querySelectorAll('[data-transfer-field]')].map(control => ({
+            name: control.dataset.transferField, control,
+            visual: svSelectRegistry.get(control)?.button,
+            messageAnchor: control.parentElement?.classList.contains('transfer-control') ? control.parentElement : undefined
+        })),
+        errors: transferFormErrors,
+        signal: lifecycle.signal
+    });
+    $('asset').dataset.transferField = 'transfer-global-asset';
     // Exact base-unit amounts
     const units = (s, asset = token()) => parseUnits(s, asset);
     const amountString = (n, asset = token()) => formatUnits(n, asset);
@@ -313,7 +375,7 @@ export function initializeSolventify() {
     function maxAmountForRow(row) {
         const asset = rowToken(row);
         if (!wallet || !walletAddress || !hasBalance(asset)) return null;
-        let remaining = balances[asset];
+        let remaining = balances[asset] > MAX_BASE_UNITS ? MAX_BASE_UNITS : balances[asset];
         for (const other of rows) {
             if (other !== row && rowToken(other) === asset) {
                 remaining -= units(other.amount, asset) ?? 0n;
@@ -322,28 +384,25 @@ export function initializeSolventify() {
         return remaining > 0n ? remaining : 0n;
     }
     function checkAmountEdit(raw, row) {
-        const asset = rowToken(row), text = normalizeAmountDraft(raw, asset);
-        if (text === null) return { error: "Enter numbers and a single decimal separator only (up to " + decimals[asset] + " decimal places for " + asset + ').' };
-        const model = amountModelValue(text);
-        const value = model === '' ? 0n : units(model, asset);
-        if (value === null) return { error: "Enter a valid decimal amount." };
-        const cap = maxAmountForRow(row);
-        const previous = units(row.amount, asset) ?? 0n;
-
-        if (cap !== null && value > cap && !(previous > cap && value < previous)) {
-            return { error: "The amount exceeds the remaining available balance: " + amountString(cap, asset) + ' ' + asset + '.' };
-        }
-        return { text, model };
+        return validateAmountEdit(raw, rowToken(row), maxAmountForRow(row), row.amount);
     }
     function makeAmountField(row, i) {
         const wrap = document.createElement('div'); wrap.className = 'amount-field-wrap';
+        const control = document.createElement('div'); control.className = 'transfer-control';
         const input = document.createElement('input');
         input.type = 'text'; input.className = 'field amount'; input.placeholder = '0.00';
-        input.value = row.amount; input.inputMode = 'decimal'; input.maxLength = 27;
+        input.value = row.amount; input.inputMode = 'decimal';
         input.autocomplete = 'off'; input.spellcheck = false;
         input.dataset.amountRow = String(i);
         input.setAttribute('aria-label', "Amount in row " + (i + 1));
-        input.setAttribute('aria-describedby', 'error');
+        input.dataset.transferField = transferFieldName(row, 'amount');
+        input.required = true;
+        function rejectAmount(message) {
+            rejectedAmounts.set(row, 'Input not accepted. ' + message);
+            showError();
+            transferGuard.invalidate();
+            transferValidation.touch(input.dataset.transferField);
+        }
         let lastAccepted = input.value, previousCaret = input.value.length;
 
         const candidate = data => {
@@ -354,7 +413,7 @@ export function initializeSolventify() {
         const preventInvalidInsertion = (event, data) => {
             if (typeof data !== 'string') return;
             const result = checkAmountEdit(candidate(data), row);
-            if (result.error) { event.preventDefault(); showError(result.error); }
+            if (result.error) { event.preventDefault(); rejectAmount(result.error); }
         };
         input.addEventListener('beforeinput', event => {
             previousCaret = input.selectionStart ?? input.value.length;
@@ -370,7 +429,7 @@ export function initializeSolventify() {
                 input.value = lastAccepted;
                 const caret = Math.min(previousCaret, lastAccepted.length);
                 input.setSelectionRange(caret, caret);
-                showError(result.error);
+                rejectAmount(result.error);
                 return;
             }
             if (input.value !== result.text) {
@@ -379,7 +438,7 @@ export function initializeSolventify() {
                 input.setSelectionRange(Math.max(0, caret), Math.max(0, caret));
             }
             lastAccepted = result.text;
-            row.amount = result.model;
+            row.amount = result.model; rejectedAmounts.delete(row);
             refresh();
         });
         input.addEventListener('compositionend', () => input.dispatchEvent(new Event('input', { bubbles: true })));
@@ -395,29 +454,22 @@ export function initializeSolventify() {
             const asset = rowToken(row), cap = maxAmountForRow(row);
             if (cap === null || cap <= 0n) return;
             const text = amountString(cap, asset);
-            if (units(text, asset) === null) { showError("Unable to represent the available balance."); return; }
-            row.amount = text; input.value = text; lastAccepted = text;
+            if (units(text, asset) === null) { rejectAmount("Unable to represent the available balance"); return; }
+            row.amount = text; input.value = text; lastAccepted = text; rejectedAmounts.delete(row);
             refresh();
             // Fee estimation pending
-            if (APP_CONFIG.assets[asset]?.native) toast("MAX for " + asset + " calculated before fees. Reserve the network fee before signing.", 'warning', "Fee reserve");
+            if (APP_CONFIG.assets[asset]?.native) toast("MAX for " + asset + " calculated before fees. Reserve the network fee before signing", 'warning', "Fee reserve");
         };
-        wrap.append(input, max);
+        control.append(input, max); wrap.append(control);
         return wrap;
     }
     function syncAmountControls() {
-        let warning = '';
         const root = $('recipients');
         root.querySelectorAll('[data-amount-row]').forEach(input => {
-            const i = Number(input.dataset.amountRow), row = rows[i];
+            const row = rows[Number(input.dataset.amountRow)];
             if (!row) return;
-            const asset = rowToken(row), n = units(row.amount, asset), cap = maxAmountForRow(row);
-            const invalid = Boolean(row.amount && (n === null || (cap !== null && n > cap)));
-            const message = n === null ? "Invalid amount for " + asset + '.'
-                : "Total " + asset + " exceeds the available balance.";
-            input.setAttribute('aria-invalid', String(invalid));
-            input.setCustomValidity(invalid ? message : '');
-            input.title = invalid ? message : "Amount of " + asset + " (up to " + decimals[asset] + " decimal places)";
-            if (invalid && !warning) warning = "Row " + (i + 1) + ': ' + message;
+            const asset = rowToken(row);
+            input.title = "Amount of " + asset + " (up to " + decimals[asset] + " decimal places)";
         });
         root.querySelectorAll('[data-max-row]').forEach(button => {
             const row = rows[Number(button.dataset.maxRow)];
@@ -429,11 +481,12 @@ export function initializeSolventify() {
                     : "Use up to " + amountString(cap, asset) + ' ' + asset + (APP_CONFIG.assets[asset]?.native ? " (before fees)" : '');
             button.setAttribute('aria-label', 'MAX: ' + button.title);
         });
-        return warning;
     }
     function clearIncompatibleAmount(row) {
+        rejectedAmounts.delete(row);
         if (row.amount && units(row.amount, rowToken(row)) === null) {
             row.amount = '';
+            rejectedAmounts.set(row, "Amount cleared. Use up to " + decimals[rowToken(row)] + " decimal places");
             return true;
         }
         return false;
@@ -470,6 +523,7 @@ export function initializeSolventify() {
         $('transferMenuToggle').setAttribute('aria-current', 'false');
     }
     function renderTransferMode() {
+        transferValidation.reset();
         const m = TRANSFER_MODES[transferMode], multi = transferMode !== 'oneMany', shared = transferMode === 'manyOne';
         $('modeHeading').textContent = "New transfer";
         $('globalAssetBlock').hidden = multi; $('sharedRecipientBlock').hidden = !shared;
@@ -478,21 +532,27 @@ export function initializeSolventify() {
         const labels = shared ? ["Asset", "Amount", ''] : transferMode === 'manyMany' ? ["Asset", "Solana address", "Amount", ''] : ["Solana address", "Amount", ''];
         $('recipientHead').replaceChildren(...labels.map((l, i) => { const span = document.createElement('span'); span.textContent = l; if (l === "Amount") span.style.textAlign = 'right'; return span }));
         if (shared) { $('sharedRecipientField').replaceChildren(makeAddressField(currentDraft().recipient, "Shared recipient address")) }
+        else $('sharedRecipientField').replaceChildren();
         updateModeNavigation(); renderRows();
     }
     function makeAddressField(r, label) {
         const wrap = document.createElement('div'); wrap.className = 'address-field-wrap';
-        const addr = document.createElement('input'); addr.className = 'field'; addr.placeholder = "Wallet address"; addr.value = r.address; addr.setAttribute('aria-label', label); addr.autocomplete = 'off'; addr.spellcheck = false; addr.maxLength = 44; addr.title = "Public Solana address"; addr.oninput = () => { r.address = addr.value; refresh() };
-        const b = document.createElement('button'); b.type = 'button'; b.className = 'address-picker-trigger'; b.title = "Choose saved address"; b.setAttribute('aria-label', "Choose saved address: " + label); b.append(svgIcon('book')); b.onclick = () => openAddressPicker(r); wrap.append(addr, b); return wrap;
+        const control = document.createElement('div'); control.className = 'transfer-control';
+        const addr = document.createElement('input'); addr.className = 'field'; addr.placeholder = "Wallet address"; addr.value = r.address; addr.setAttribute('aria-label', label); addr.autocomplete = 'off'; addr.autocapitalize = 'none'; addr.spellcheck = false; addr.required = true; addr.title = "Public Solana address";
+        addr.dataset.transferField = transferFieldName(r, 'address');
+        addr.oninput = () => { r.address = addr.value; refresh() };
+        const b = document.createElement('button'); b.type = 'button'; b.className = 'address-picker-trigger'; b.title = "Choose saved address"; b.setAttribute('aria-label', "Choose saved address: " + label); b.append(svgIcon('book')); b.onclick = () => openAddressPicker(r);
+        control.append(addr, b); wrap.append(control); return wrap;
     }
     function makeAssetField(r, i) {
         const wrap = document.createElement('div'); wrap.className = 'mode-token-field'; const select = document.createElement('select'); select.className = 'field'; select.setAttribute('aria-label', "Asset in row " + (i + 1));
         for (const asset of ASSETS) { const o = document.createElement('option'); o.value = asset; o.textContent = ASSET_NAMES[asset]; o.disabled = transferMode === 'manyOne' && rows.some(other => other !== r && other.asset === asset); select.append(o) }
+        select.dataset.transferField = transferFieldName(r, 'asset');
         select.value = r.asset; select.onchange = () => {
             r.asset = select.value;
             const cleared = clearIncompatibleAmount(r);
             renderRows();
-            if (cleared) toast("The previous amount had incompatible decimal precision. Enter a new amount for " + r.asset + '.', 'warning', "Incompatible amount");
+            if (cleared) transferValidation.touch(transferFieldName(r, 'amount'));
         };
         const balance = document.createElement('small'); balance.className = 'mode-token-balance'; balance.dataset.rowBalance = String(i); const assetLabel = document.createElement('span'); assetLabel.className = 'mobile-asset-label'; assetLabel.textContent = "Asset"; assetLabel.setAttribute('aria-hidden', 'true'); wrap.append(assetLabel, select, balance); return wrap;
     }
@@ -510,6 +570,7 @@ export function initializeSolventify() {
         }); enhanceSelects(); refresh(); viewport.scrollTop = previousScroll;
     }
     function refresh() {
+        updateBookRegistrationAccess();
         const entries = transferEntries(), totals = totalsByAsset(entries), multi = transferMode !== 'oneMany', t = token();
         $('count').textContent = '(' + rows.length + ')'; $('num').textContent = countRecipients(entries); $('sendCount').textContent = entries.filter(r => r.address && units(r.amount, r.asset) > 0n).length;
         const list = $('modeTotals'); list.replaceChildren(); list.hidden = !multi; $('summaryNote').hidden = !multi;
@@ -526,7 +587,7 @@ export function initializeSolventify() {
         if (!multi) $('remaining').classList.remove('multi-remaining');
         $('balance').textContent = balanceLabel(t); $('assetIcon').replaceChildren(svgIcon(ASSET_ICONS[t])); $('assetIcon').className = 'asset-icon ' + t.toLowerCase();
         document.querySelectorAll('[data-row-balance]').forEach(el => { const r = rows[Number(el.dataset.rowBalance)]; if (r) el.textContent = "Balance: " + balanceLabel(r.asset) });
-        $('add').disabled = rows.length >= APP_CONFIG.maxTransferRows || (transferMode === 'manyOne' && rows.length >= ASSETS.length); showError(syncAmountControls());
+        $('add').disabled = rows.length >= APP_CONFIG.maxTransferRows || (transferMode === 'manyOne' && rows.length >= ASSETS.length); syncAmountControls(); showError(); transferValidation.refresh();
         if ($('security').classList.contains('active')) renderSecurity();
         renderDashboard();
     }
@@ -538,36 +599,56 @@ export function initializeSolventify() {
         viewport.scrollTop = viewport.scrollHeight;
         $('recipients').lastElementChild?.querySelector('.sv-select-trigger, input')?.focus({ preventScroll: true });
     }
+    function transferContext() {
+        const current = registrationWallet();
+        return {
+            provider: current?.provider ?? null, address: current?.address ?? null,
+            network: APP_CONFIG.network, epoch: walletOperationVersion,
+            bookKey: bookStore.key, bookCurrent: bookStore.current(), book: bookState,
+            online: navigator.onLine, rpcVerified: rpcState === 'verified',
+            balances, assets: APP_CONFIG.assets, maxRows: APP_CONFIG.maxTransferRows, parseUnits: units
+        };
+    }
     function validate() {
-        if (!rows.length || rows.length > APP_CONFIG.maxTransferRows) return "Check the number of transfer rows";
-        const seen = new Set(), entries = transferEntries(), totals = totalsByAsset(entries);
-        for (const [i, r] of entries.entries()) {
-            if (!ASSETS.includes(r.asset)) return "Row " + (i + 1) + ": select a valid asset";
-            if (!validAddress(r.address)) return transferMode === 'manyOne' ? "Enter a valid Solana address for the recipient" : "Row " + (i + 1) + ": enter a valid Solana address";
-            if (!addressAllowed(r.address, r.asset)) return "Row " + (i + 1) + ": address is not on the allowlist for " + r.asset + '';
-            const key = r.asset + '|' + r.address; if (seen.has(key)) return "Row " + (i + 1) + ": duplicate asset/address pair. Combine the amounts"; seen.add(key);
-            const n = units(r.amount, r.asset); if (n === null || n <= 0n) return "Row " + (i + 1) + ": enter a positive amount with up to " + decimals[r.asset] + " decimal places";
-        }
-        for (const [asset, n] of Object.entries(totals)) if (wallet && hasBalance(asset) && n > balances[asset]) return "Total " + asset + " exceeds the available balance";
-        return '';
+        return transferGuard.inspect(transferEntries(), transferContext()).errors[0] || '';
     }
     function reviewTransfer() {
-        const err = validate(); if (err) { showError(err); toast(err, 'warning', "Review transfer"); return }
-        const entries = transferEntries(), totals = totalsByAsset(entries);
+        showError();
+        if (!transferValidation.validate()) {
+            transferGuard.invalidate();
+            pending = null;
+            return;
+        }
+        const epoch = walletOperationVersion, context = transferContext();
+        if (epoch !== walletOperationVersion) return;
+        const entries = transferEntries(), check = transferGuard.prepare(entries, context);
+        const err = check.errors[0]; if (err) { showError(err); toast(err, 'warning', "Review transfer"); return }
+        const totals = totalsByAsset(entries);
         pending = { mode: transferMode, entries: entries.map(r => ({ ...r })), totals: { ...totals }, count: countRecipients(entries) };
         $('reviewList').replaceChildren(); $('reviewMode').textContent = TRANSFER_MODES[transferMode].label + ' - ' + pending.count + " recipient(s) - " + entries.length + " transfer(s)";
         for (const [i, r] of entries.entries()) { const line = document.createElement('div'); line.className = 'review-row'; const addr = document.createElement('span'); addr.textContent = (i + 1) + '. ' + r.address; const value = document.createElement('b'); value.textContent = r.amount + ' ' + r.asset; line.append(addr, value); $('reviewList').append(line) }
         $('reviewTotal').replaceChildren(...totalLines(totals).map(text => { const el = document.createElement('span'); el.textContent = text; return el })); $('confirm').disabled = true;
-        $('reviewNotice').textContent = wallet ? "Fee estimation, signing and submission integration is pending" : "Local draft. Connect your wallet and integrate signing and submission to continue";
+        const notes = [];
+        if (securityPreferences.newRecipientWarning && check.newRecipients.length) notes.push(check.newRecipients.length + ' recipient(s) are not saved for the selected assets. Verify their full addresses');
+        notes.push(...check.blockers, 'Signing and submission integration is pending. No funds will be sent');
+        $('reviewNotice').textContent = notes.join(' ');
         setStep(2); openModal('reviewModal');
-        toast("Review the details before signing. Signing and submission are not yet integrated.", 'info', "Transfer prepared");
+        toast("Review the details before signing. Signing and submission are not yet integrated", 'info', "Transfer prepared");
     }
     function confirmTransfer() {
-        // Transaction submission disabled
+        // No signing/submission adapter is active in this alpha
         if (!pending) return;
+        const result = transferGuard.verify(transferEntries(), transferContext());
+        transferGuard.invalidate();
+        if (!result.valid) {
+            $('reviewNotice').textContent = result.reason || result.errors[0] || result.blockers[0];
+            $('confirm').disabled = true;
+            recordSecurity('Transfer blocked', 'Preflight or review validation did not pass', 'warning');
+            return;
+        }
         $('confirm').disabled = true;
         $('reviewNotice').textContent = "Signing and submission integration is pending";
-        toast("No transaction has been submitted.", 'warning', "Signing and submission unavailable");
+        toast("No transaction has been submitted", 'warning', "Signing and submission unavailable");
     }
     function renderHistory() {
         const root = $('historyBody'); root.replaceChildren();
@@ -704,12 +785,12 @@ export function initializeSolventify() {
     // On-chain confirmation required
     function notifyTransaction({ id, status, message } = {}) {
         const states = {
-            pending: { type: 'pending', title: "Awaiting approval", message: "Review and approve the operation in your wallet." },
-            submitted: { type: 'pending', title: "Transaction submitted", message: "Waiting for confirmation from the Solana network." },
-            confirmed: { type: 'success', title: "Transfer confirmed", message: "The operation has been successfully confirmed on the network." },
-            failed: { type: 'error', title: "Transfer failed", message: "Unable to complete the operation." },
-            cancelled: { type: 'warning', title: "Operation cancelled", message: "The transfer request has been cancelled." },
-            unverified: { type: 'warning', title: "Confirmation pending", message: "The result could not be verified. Check the signature before submitting again." }
+            pending: { type: 'pending', title: "Awaiting approval", message: "Review and approve the operation in your wallet" },
+            submitted: { type: 'pending', title: "Transaction submitted", message: "Waiting for confirmation from the Solana network" },
+            confirmed: { type: 'success', title: "Transfer confirmed", message: "The operation has been successfully confirmed on the network" },
+            failed: { type: 'error', title: "Transfer failed", message: "Unable to complete the operation" },
+            cancelled: { type: 'warning', title: "Operation cancelled", message: "The transfer request has been cancelled" },
+            unverified: { type: 'warning', title: "Confirmation pending", message: "The result could not be verified. Check the signature before submitting again" }
         };
         if (!Object.hasOwn(states, status) || typeof id !== 'string' || !id.trim()) return null;
         const state = states[status];
@@ -800,14 +881,14 @@ export function initializeSolventify() {
     }
     function closeModal(id) {
         if (HEADER_POPOVERS[id]) { closeHeaderPopover(id, true); return; }
-        svSelectClose(); $(id).hidden = true; if (id === 'reviewModal') { setStep(1); pending = null } focusBefore?.focus();
+        svSelectClose(); $(id).hidden = true; if (id === 'reviewModal') { setStep(1); pending = null; transferGuard.invalidate() } focusBefore?.focus();
     }
     function setStep(n) { [1, 2, 3].forEach(i => { $('s' + i).className = 'step ' + (i === n ? 'active' : i < n ? 'done' : '') }) }
     function showView(id) {
         const wasDrawerOpen = closeMobileMenu(false);
         svSelectClose();
         document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === id)); document.querySelectorAll('.nav [data-view]').forEach(b => { b.classList.toggle('active', b.dataset.view === id); b.setAttribute('aria-current', b.dataset.view === id ? 'page' : 'false') });
-        if (id === 'history') renderHistory(); if (id === 'addresses') renderBook(); if (id === 'security') renderSecurity();
+        if (id === 'history') renderHistory(); if (id === 'addresses') { renderBook(); bookSyncBridge?.offerRestore(); } if (id === 'security') renderSecurity();
         setTransferMenuExpanded(id === 'send');
         if (id === 'home' || id === 'assets' || id === 'send') renderDashboard();
         enhanceSelects(); updateModeNavigation(); window.scrollTo(0, 0);
@@ -817,36 +898,56 @@ export function initializeSolventify() {
         }
     }
     // Local address book
-    const BOOK_KEY = 'solventify.addressbook.v1';
     const BOOK_TOKENS = ['SOL', 'USDC', 'BOCE', 'ALL'];
-    let bookState = { contacts: [], enabled: false }, bookSelected = new Set(), editingAddress = null, pickerRow = null, bulkDraft = [];
+    let bookState = emptyBook(), bookSelected = new Set(), editingAddress = null, pickerRow = null, bulkDraft = [];
     let bookStorageAvailable = true;
-    try {
-        const stored = JSON.parse(localStorage.getItem(BOOK_KEY) || 'null');
-        if (stored && Array.isArray(stored.contacts)) {
-            bookState.enabled = stored.enabled === true;
-            const ids = new Set();
-            bookState.contacts = stored.contacts.filter(c => c && typeof c.id === 'string' && !ids.has(c.id) && ids.add(c.id) && typeof c.label === 'string' && c.label.trim().length >= 4 && c.label.length <= 20 && BOOK_TOKENS.includes(c.currency) && typeof c.address === 'string' && validAddress(c.address)).map(c => ({ id: c.id, label: c.label, address: c.address, currency: c.currency, white: c.white === true, origin: typeof c.origin === 'string' ? c.origin.slice(0, 60) : '', updated: typeof c.updated === 'string' && !isNaN(Date.parse(c.updated)) ? c.updated : new Date().toISOString() }));
-        }
-    } catch (e) { bookStorageAvailable = false; }
-    function saveBook() {
-        try { localStorage.setItem(BOOK_KEY, JSON.stringify(bookState)); bookStorageAvailable = true; }
-        catch (e) { bookStorageAvailable = false; }
-        return bookStorageAvailable;
+    function renderBookScope() {
+        const note = document.querySelector('#addresses .book-note');
+        const description = wallet && bookStore.key
+            ? 'Local addresses for ' + formatAddress(walletAddress) + ' on ' + networkName() + '. The allowlist is local and does not change wallet permissions'
+            : 'Connect a verified wallet to access its address book. Saved contacts remain in this browser';
+        if (note && note.textContent !== description) note.textContent = description;
+        const legacy = $('securityLegacy');
+        if (legacy) legacy.hidden = !bookStore.legacyRaw();
+        if ($('securityMigrate')) $('securityMigrate').disabled = !registrationWallet() || !bookStore.canMigrate();
     }
-    function bookToast(msg) { toast(msg + (bookStorageAvailable ? '' : " Storage unavailable; changes only last for this session"), bookStorageAvailable ? 'success' : 'warning', "Address book"); }
+    function closeScopedBook() {
+        bookStore.close();
+        bookState = emptyBook(); bookSelected.clear(); editingAddress = null; pickerRow = null; bulkDraft = [];
+        bookStorageAvailable = true;
+    }
+    function openScopedBook() {
+        bookState = bookStore.open(APP_CONFIG.network, walletAddress);
+        bookStorageAvailable = bookStore.status === 'ready';
+        bookSelected.clear(); editingAddress = null; pickerRow = null; bulkDraft = [];
+        if (!bookStorageAvailable) toast('The scoped address book cannot be read. Existing stored data has not been changed', 'warning', 'Address book');
+        renderBook(); renderBookScope();
+    }
+    function saveBook(next = bookState) {
+        try {
+            if (!registrationWallet() || !bookStore.current()) throw new Error('Wallet or local storage changed');
+            bookState = bookStore.write(next);
+            bookStorageAvailable = true;
+            transferGuard.invalidate();
+            renderBookScope();
+            return true;
+        } catch (_) {
+            bookState = bookStore.reload(); bookStorageAvailable = bookStore.status === 'ready';
+            invalidateAddressRegistration(); closeAccountModals(); renderBook();
+            toast('Addresses could not be saved. The stored copy was not overwritten. Review the current wallet and local storage', 'error', 'Address book');
+            return false;
+        }
+    }
+    function bookToast(msg) { if (bookStorageAvailable) toast(msg, 'success', 'Address book'); }
     function bookID() { return (globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)); }
     function bookEl(tag, text, cls) { const el = document.createElement(tag); if (text !== undefined) el.textContent = text; if (cls) el.className = cls; return el; }
-    function bookButton(name, label, fn, danger = false) { const b = bookEl('button', undefined, 'book-icon-btn' + (danger ? ' danger' : '')); b.type = 'button'; b.title = label; b.setAttribute('aria-label', label); b.append(svgIcon(name)); b.onclick = fn; return b; }
+    function bookButton(name, label, fn, danger = false) { const b = bookEl('button', undefined, 'book-icon-btn' + (danger ? ' danger' : '')); b.type = 'button'; b.title = label; b.setAttribute('aria-label', label); b.append(svgIcon(name)); b.onclick = fn; if (['edit', 'shield', 'trash', 'copy'].includes(name) && bookStore.key) { b.dataset.bookRegistration = 'true'; b.disabled = !bookSyncBridge?.isWalletConnected(); } return b; }
     function bookError(id, message = '') { $(id).textContent = message; $(id).hidden = !message; }
     function compatible(contact, asset) { return contact.currency === 'ALL' || contact.currency === asset; }
     function addressAllowed(address, asset) { return !bookState.enabled || bookState.contacts.some(c => c.address === address && c.white && compatible(c, asset)); }
-    function bookValidate(entry, existing) {
-        if (entry.label.length < 4 || entry.label.length > 20) return "The label must contain between 4 and 20 characters";
-        if (!BOOK_TOKENS.includes(entry.currency)) return "Select a valid currency";
-        if (!validAddress(entry.address)) return "Enter a valid public Solana address";
-        if (existing.some(c => c.id !== entry.id && c.address === entry.address && (c.currency === entry.currency || c.currency === 'ALL' || entry.currency === 'ALL'))) return "This address is already saved for this currency or as a universal address";
-        return '';
+    function bookFieldErrors(entry, existing, originRequired = false) {
+        const knownMints = Object.values(APP_CONFIG.assets ?? {}).map(asset => asset.mint).filter(Boolean);
+        return validateAddressFields(entry, existing, { currencies: BOOK_TOKENS, originRequired, knownMints });
     }
     function formatAddress(a) { return a.slice(0, 8) + '…' + a.slice(-7); }
     function visibleBook() {
@@ -856,7 +957,8 @@ export function initializeSolventify() {
     function syncBookSelection() {
         const shown = visibleBook(), n = shown.filter(c => bookSelected.has(c.id)).length;
         $('bookSelectAll').checked = !!shown.length && n === shown.length; $('bookSelectAll').indeterminate = n > 0 && n < shown.length;
-        $('bookDeleteSelected').disabled = !n; $('bookExport').disabled = !shown.length;
+        $('bookDeleteSelected').disabled = !n || !registrationWallet(); $('bookExport').disabled = !shown.length || !registrationWallet();
+        if ($('bookExport').tagName === 'SELECT') svSelectSync($('bookExport'));
         $('bookCount').textContent = shown.length + " of " + bookState.contacts.length + " addresses" + (n ? ' - ' + n + " selected" : '');
     }
     function renderBook() {
@@ -864,9 +966,9 @@ export function initializeSolventify() {
         $('whiteStatus').classList.toggle('enabled', bookState.enabled);
         $('whiteStatus').lastElementChild.textContent = bookState.enabled ? "Allowlist enabled" : "Allowlist disabled";
         $('bookTableWrap').hidden = !shown.length; $('bookEmpty').hidden = !!shown.length;
-        $('bookEmptyTitle').textContent = bookState.contacts.length ? "No addresses found" : "Your address book is empty";
-        $('bookEmptyText').textContent = bookState.contacts.length ? "Try other filters or search for a different label" : "Add an address to select it for future transfers";
-        $('bookEmptyAdd').hidden = !!bookState.contacts.length;
+        $('bookEmptyTitle').textContent = !wallet ? 'Connect your wallet' : !bookStorageAvailable ? 'Address book unavailable' : bookState.contacts.length ? 'No addresses found' : 'Your address book is empty';
+        $('bookEmptyText').textContent = !wallet ? 'Connect to view addresses for your wallet and network' : !bookStorageAvailable ? 'Stored data was preserved. Check local storage before continuing' : bookState.contacts.length ? 'Try other filters or search for a different label' : 'Add an address to select it for future transfers';
+        $('bookEmptyAdd').hidden = !wallet || !bookStorageAvailable || !!bookState.contacts.length;
         for (const c of shown) {
             const tr = bookEl('tr'), td = (content, cls) => { const cell = bookEl('td', undefined, cls); if (typeof content === 'string') cell.textContent = content; else cell.append(content); tr.append(cell); return cell };
             const ck = bookEl('input'); ck.type = 'checkbox'; ck.checked = bookSelected.has(c.id); ck.setAttribute('aria-label', "Select " + c.label); ck.onchange = () => { ck.checked ? bookSelected.add(c.id) : bookSelected.delete(c.id); syncBookSelection() }; td(ck);
@@ -875,64 +977,203 @@ export function initializeSolventify() {
             const cur = bookEl('span', undefined, 'book-token'); cur.append(svgIcon(({ SOL: 'solana', USDC: 'usdc', BOCE: 'boce', ALL: 'globe' })[c.currency]), document.createTextNode(c.currency === 'ALL' ? 'Universal' : c.currency)); td(cur);
             const addressText = bookEl('span', formatAddress(c.address), 'book-address-text'); addressText.title = c.address; td(addressText);
             td('Solana'); td(c.origin || '—'); td(new Date(c.updated).toLocaleString("en-US", { dateStyle: 'short', timeStyle: 'short' }));
-            const acts = bookEl('div', undefined, 'book-row-actions'); acts.append(bookButton('copy', "Copy address for " + c.label, () => copyBookAddress(c.address)), bookButton('edit', "Edit " + c.label, () => openAddressEditor(c)), bookButton('shield', c.white ? "Remove from allowlist" : "Add to allowlist", () => { if (c.white && bookState.enabled && !confirm("Remove this address from the allowlist?")) return; c.white = !c.white; c.updated = new Date().toISOString(); saveBook(); renderBook(); bookToast(c.white ? "Address added to allowlist" : "Address removed from allowlist"); }), bookButton('trash', "Delete " + c.label, () => deleteBook([c.id]), true)); td(acts); root.append(tr);
+            const acts = bookEl('div', undefined, 'book-row-actions'); acts.append(bookButton('copy', "Copy address for " + c.label, () => copyBookAddress(c.address)), bookButton('edit', "Edit " + c.label, () => openAddressEditor(c)), bookButton('shield', c.white ? "Remove from allowlist" : "Add to allowlist", () => { void toggleBookAllowlist(c); }), bookButton('trash', "Delete " + c.label, () => deleteBook([c.id]), true)); td(acts); root.append(tr);
         }
         syncBookSelection();
     }
     async function copyBookAddress(address) {
+        if (!registrationWallet() || !bookStore.current()) return;
         try { if (!navigator.clipboard) throw Error(); await navigator.clipboard.writeText(address); toast("Address copied", 'success', "Copied to clipboard"); }
         catch (e) { const input = bookEl('textarea'); input.value = address; input.style.position = 'fixed'; input.style.left = '-9999px'; document.body.append(input); input.select(); const ok = document.execCommand('copy'); input.remove(); toast(ok ? "Address copied" : "Could not copy. Open Edit to copy the full address", ok ? 'success' : 'error', ok ? "Copied to clipboard" : "Copy failed"); }
     }
-    function deleteBook(ids) {
-        if (!ids.length || !confirm("Delete " + ids.length + " saved address(es)?")) return;
-        bookState.contacts = bookState.contacts.filter(c => !ids.includes(c.id)); ids.forEach(id => bookSelected.delete(id)); saveBook(); renderBook(); bookToast("Addresses deleted");
+    // Check the original state again after an asynchronous confirmation
+    function localBookConfirmationSnapshot() {
+        let stored;
+        try { if (bookStore.key) stored = localStorage.getItem(bookStore.key); } catch (_) { }
+        return { key: bookStore.key, epoch: walletOperationVersion, serialized: JSON.stringify(bookState), stored };
     }
+    function confirmLocalBookUnchanged(snapshot) {
+        if (controllerDisposed || !registrationWallet() || !bookStore.current()) return false;
+        const current = localBookConfirmationSnapshot();
+        if (current.key !== snapshot.key || current.epoch !== snapshot.epoch || current.serialized !== snapshot.serialized || current.stored !== snapshot.stored) {
+            toast("The address book changed. Review the addresses and try again", 'warning', "Address book");
+            return false;
+        }
+        return true;
+    }
+    async function toggleBookAllowlist(contact) {
+        if (!registrationWallet() || !bookStore.current() || !bookState.contacts.includes(contact)) return;
+        if (contact.white && bookState.enabled) {
+            const snapshot = localBookConfirmationSnapshot();
+            const accepted = await confirmAction({
+                title: 'Remove from allowlist?',
+                message: 'This address will no longer be allowed for transfers while the allowlist is enabled',
+                tone: 'warning',
+                confirmLabel: 'Remove',
+                details: [{ label: 'Label', value: contact.label }, { label: 'Address', value: contact.address }],
+                signal: bookLifecycle.signal
+            });
+            if (!accepted || !confirmLocalBookUnchanged(snapshot) || !bookState.contacts.includes(contact)) return;
+        }
+        contact.white = !contact.white;
+        contact.updated = new Date().toISOString();
+        if (!saveBook()) return; renderBook();
+        bookToast(contact.white ? "Address added to allowlist" : "Address removed from allowlist");
+    }
+    async function deleteBook(ids) {
+        if (!registrationWallet() || !bookStore.current()) return;
+        const selected = new Set(ids);
+        const targets = bookState.contacts.filter(contact => selected.has(contact.id));
+        if (!targets.length) return;
+        const snapshot = localBookConfirmationSnapshot();
+        const accepted = await confirmAction({
+            title: targets.length === 1 ? 'Delete saved address?' : 'Delete saved addresses?',
+            message: 'Remove ' + targets.length + (targets.length === 1 ? ' address' : ' addresses') + ' from this browser',
+            tone: 'danger',
+            confirmLabel: 'Delete',
+            details: targets.length === 1 ? [{ label: 'Label', value: targets[0].label }, { label: 'Address', value: targets[0].address }] : [{ label: 'Selected addresses', value: targets.length }],
+            note: 'Your remote backup will remain unchanged until you choose to sync or delete it',
+            signal: bookLifecycle.signal
+        });
+        if (!accepted || !confirmLocalBookUnchanged(snapshot)) return;
+        bookState.contacts = bookState.contacts.filter(contact => !selected.has(contact.id));
+        selected.forEach(id => bookSelected.delete(id));
+        if (!saveBook()) return; renderBook(); bookToast("Addresses deleted");
+    }
+    function validationField(name, control) {
+        return { name, control, visual: svSelectRegistry.get(control)?.button };
+    }
+    function readAddressEntry() {
+        return {
+            id: editingAddress, label: $('addressLabel').value, currency: $('addressUniversal').checked ? 'ALL' : $('addressCurrency').value,
+            address: $('addressValue').value, origin: $('addressHasOrigin').checked ? $('addressOrigin').value : '', white: $('addressWhite').checked
+        };
+    }
+    function normalizedEntry(entry) {
+        return {
+            ...entry, id: entry.id || bookID(), label: entry.label.trim(), address: entry.address.trim(),
+            origin: entry.origin.trim(), updated: new Date().toISOString()
+        };
+    }
+    const addressValidation = createFormValidation({
+        root: $('addressForm'),
+        fields: () => [
+            validationField('label', $('addressLabel')),
+            validationField('currency', $('addressCurrency')),
+            validationField('address', $('addressValue')),
+            validationField('origin', $('addressOrigin'))
+        ],
+        errors: () => bookFieldErrors(readAddressEntry(), bookState.contacts, $('addressHasOrigin').checked),
+        signal: lifecycle.signal
+    });
     function openAddressEditor(c = null) {
+        addressRegistrationSession = bookSyncBridge?.captureRegistrationSession() ?? null;
+        if (!addressRegistrationSession) return;
         $('bookAddMenu').open = false; editingAddress = c?.id || null; $('addressTitle').textContent = c ? "Edit address" : "Save address";
         $('addressLabel').value = c?.label || ''; $('addressUniversal').checked = c?.currency === 'ALL'; $('addressCurrency').value = c && c.currency !== 'ALL' ? c.currency : token(); $('addressCurrency').disabled = $('addressUniversal').checked;
-        $('addressValue').value = c?.address || ''; $('addressHasOrigin').checked = !!c?.origin; $('originWrap').hidden = !$('addressHasOrigin').checked; $('addressOrigin').value = c?.origin || ''; $('addressWhite').checked = c?.white || false;
-        bookError('addressError'); openModal('addressModal');
+        $('addressValue').value = c?.address || ''; $('addressHasOrigin').checked = !!c?.origin; $('originWrap').hidden = !$('addressHasOrigin').checked; $('addressOrigin').value = c?.origin || ''; $('addressOrigin').disabled = !$('addressHasOrigin').checked; $('addressOrigin').required = $('addressHasOrigin').checked; $('addressWhite').checked = c?.white || false;
+        addressValidation.reset(); bookError('addressError'); openModal('addressModal');
+    }
+    for (const id of ['addressValue', 'addressCurrency', 'addressUniversal']) {
+        listen($(id), id === 'addressValue' ? 'input' : 'change', () => { if (editingAddress) $('addressWhite').checked = false; });
     }
     $('addressUniversal').onchange = () => { $('addressCurrency').disabled = $('addressUniversal').checked; svSelectSync($('addressCurrency')); };
-    $('addressHasOrigin').onchange = () => { $('originWrap').hidden = !$('addressHasOrigin').checked };
+    $('addressHasOrigin').onchange = () => {
+        $('originWrap').hidden = !$('addressHasOrigin').checked;
+        $('addressOrigin').disabled = !$('addressHasOrigin').checked;
+        $('addressOrigin').required = $('addressHasOrigin').checked;
+    };
     $('addressForm').onsubmit = e => {
         e.preventDefault();
-        const c = { id: editingAddress || bookID(), label: $('addressLabel').value.trim(), currency: $('addressUniversal').checked ? 'ALL' : $('addressCurrency').value, address: $('addressValue').value.trim(), origin: $('addressHasOrigin').checked ? $('addressOrigin').value.trim() : '', white: $('addressWhite').checked, updated: new Date().toISOString() };
-        const err = bookValidate(c, bookState.contacts); if (err) { bookError('addressError', err); return }
+        if (!addressRegistrationSession || !bookSyncBridge?.requireConnectedWallet(addressRegistrationSession)) return;
+        bookError('addressError');
+        if (!addressValidation.validate()) return;
+        if (!editingAddress && bookState.contacts.length >= BOOK_MAX_CONTACTS) {
+            bookError('addressError', "The local address book cannot exceed 1000 addresses"); return;
+        }
+        const c = normalizedEntry(readAddressEntry());
         const index = bookState.contacts.findIndex(a => a.id === c.id); if (index >= 0) bookState.contacts[index] = c; else bookState.contacts.unshift(c);
-        saveBook(); closeModal('addressModal'); renderBook(); bookToast("Address saved");
+        if (!saveBook()) return; addressRegistrationSession = null; addressValidation.reset(); closeModal('addressModal'); renderBook(); bookToast("Address saved");
     };
-    function freshBulk() { return { label: '', currency: token(), address: '', white: $('bulkWhiteAll').checked } };
-    function openBulkEditor() { $('bookAddMenu').open = false; $('bulkWhiteAll').checked = false; bulkDraft = [freshBulk()]; renderBulk(); bookError('bulkError'); openModal('bulkAddressModal'); }
+    let bulkFields = [];
+    function freshBulk() { return { key: bookID(), label: '', currency: token(), address: '', white: $('bulkWhiteAll').checked } }
+    function bulkEntry(row) { return { label: row.label, currency: row.currency, address: row.address, white: row.white, origin: '' }; }
+    function bulkFieldErrors() {
+        const errors = {}, next = [...bookState.contacts];
+        for (const row of bulkDraft) {
+            const entry = bulkEntry(row);
+            const entryErrors = bookFieldErrors(entry, next);
+            for (const [field, error] of Object.entries(entryErrors)) errors[row.key + ':' + field] = error;
+            if (!Object.keys(entryErrors).length) next.push({ ...entry, address: entry.address.trim() });
+        }
+        return errors;
+    }
+    const bulkValidation = createFormValidation({
+        root: $('bulkAddressModal'),
+        fields: () => bulkFields.map(({ name, control }) => validationField(name, control)),
+        errors: bulkFieldErrors,
+        signal: lifecycle.signal
+    });
+    function openBulkEditor() {
+        bulkRegistrationSession = bookSyncBridge?.captureRegistrationSession() ?? null;
+        if (!bulkRegistrationSession) return;
+        bulkValidation.reset();
+        $('bookAddMenu').open = false; $('bulkWhiteAll').checked = false; bulkDraft = [freshBulk()]; renderBulk(); bookError('bulkError'); openModal('bulkAddressModal');
+    }
     function renderBulk() {
         const root = $('bulkAddressRows'); root.replaceChildren();
+        bulkFields = [];
         bulkDraft.forEach((c, i) => {
             const r = bookEl('div', undefined, 'bulk-row');
-            const field = (el) => { const div = bookEl('div', undefined, 'book-field'); div.append(el); return div };
-            const label = bookEl('input'); label.placeholder = "Label"; label.maxLength = 20; label.value = c.label; label.setAttribute('aria-label', "Label " + (i + 1)); label.oninput = () => { c.label = label.value; bookError('bulkError') };
+            const field = (name, el) => {
+                bulkFields.push({ name: c.key + ':' + name, control: el });
+                const div = bookEl('div', undefined, 'book-field'); div.append(el); return div;
+            };
+            const label = bookEl('input'); label.placeholder = "Label"; label.value = c.label; label.setAttribute('aria-label', "Label " + (i + 1)); label.required = true; label.oninput = () => { c.label = label.value; bookError('bulkError') };
             const select = bookEl('select'); select.setAttribute('aria-label', "Currency " + (i + 1)); for (const item of BOOK_TOKENS) { const o = bookEl('option', item === 'ALL' ? 'Universal' : item); o.value = item; select.append(o) } select.value = c.currency; select.onchange = () => { c.currency = select.value; bookError('bulkError') };
-            const address = bookEl('input'); address.placeholder = "Solana address"; address.maxLength = 44; address.autocomplete = 'off'; address.spellcheck = false; address.value = c.address; address.setAttribute('aria-label', "Address " + (i + 1)); address.oninput = () => { c.address = address.value; bookError('bulkError') };
+            const address = bookEl('input'); address.placeholder = "Solana address"; address.autocomplete = 'off'; address.autocapitalize = 'none'; address.spellcheck = false; address.required = true; address.value = c.address; address.setAttribute('aria-label', "Address " + (i + 1)); address.oninput = () => { c.address = address.value; bookError('bulkError') };
             const check = bookEl('input'); check.type = 'checkbox'; check.checked = c.white; check.setAttribute('aria-label', "Allowlist row " + (i + 1)); check.onchange = () => { c.white = check.checked; syncBulkWhite() }; const wrap = bookEl('label', undefined, 'book-check'); wrap.append(check);
-            const acts = bookEl('div', undefined, 'book-row-actions'); const duplicate = bookButton('copy', "Duplicate row " + (i + 1), () => { if (bulkDraft.length < 100) { bulkDraft.splice(i + 1, 0, { ...c, address: '' }); renderBulk() } }); duplicate.disabled = bulkDraft.length >= 100; const remove = bookButton('trash', "Remove row " + (i + 1), () => { bulkDraft.splice(i, 1); renderBulk() }, true); remove.disabled = bulkDraft.length === 1; acts.append(duplicate, remove);
-            r.append(field(label), field(select), field(address), bookEl('span', 'Solana', 'bulk-cell-text'), bookEl('span', "Not required", 'bulk-cell-text'), wrap, acts); root.append(r);
+            const acts = bookEl('div', undefined, 'book-row-actions'); const duplicate = bookButton('copy', "Duplicate row " + (i + 1), () => { if (bulkDraft.length < 100) { bulkDraft.splice(i + 1, 0, { ...c, key: bookID(), address: '' }); renderBulk() } }); duplicate.disabled = bulkDraft.length >= 100; const remove = bookButton('trash', "Remove row " + (i + 1), () => { bulkDraft.splice(i, 1); renderBulk() }, true); remove.disabled = bulkDraft.length === 1; acts.append(duplicate, remove);
+            r.append(field('label', label), field('currency', select), field('address', address), bookEl('span', 'Solana', 'bulk-cell-text'), bookEl('span', "Not required", 'bulk-cell-text'), wrap, acts); root.append(r);
         });
-        enhanceSelects(root); $('bulkAddRow').disabled = bulkDraft.length >= 100; syncBulkWhite();
+        enhanceSelects(root); $('bulkAddRow').disabled = bulkDraft.length >= 100; syncBulkWhite(); bulkValidation.refresh();
     }
     function syncBulkWhite() { const checked = bulkDraft.filter(c => c.white).length; $('bulkWhiteAll').checked = checked === bulkDraft.length; $('bulkWhiteAll').indeterminate = checked > 0 && checked < bulkDraft.length }
     $('bulkWhiteAll').onchange = () => { bulkDraft.forEach(c => c.white = $('bulkWhiteAll').checked); renderBulk() };
     $('bulkAddRow').onclick = () => { if (bulkDraft.length < 100) { bulkDraft.push(freshBulk()); renderBulk() } };
     $('bulkSave').onclick = () => {
-        const next = [], now = new Date().toISOString();
-        for (const [i, c] of bulkDraft.entries()) { const entry = { id: bookID(), label: c.label.trim(), currency: c.currency, address: c.address.trim(), white: c.white, origin: '', updated: now }; const err = bookValidate(entry, [...bookState.contacts, ...next]); if (err) { bookError('bulkError', "Row " + (i + 1) + ': ' + err); return } next.push(entry) }
-        bookState.contacts.unshift(...next); saveBook(); closeModal('bulkAddressModal'); renderBook(); bookToast(next.length + " address(es) saved");
+        if (!bulkRegistrationSession || !bookSyncBridge?.requireConnectedWallet(bulkRegistrationSession)) return;
+        bookError('bulkError');
+        if (!bulkValidation.validate()) return;
+        if (bookState.contacts.length + bulkDraft.length > BOOK_MAX_CONTACTS) {
+            bookError('bulkError', "The local address book cannot exceed 1000 addresses"); return;
+        }
+        const next = bulkDraft.map(row => normalizedEntry(bulkEntry(row)));
+        bookState.contacts.unshift(...next); if (!saveBook()) return; bulkRegistrationSession = null; bulkValidation.reset(); closeModal('bulkAddressModal'); renderBook(); bookToast(next.length + " address(es) saved");
     };
-    $('whiteSettings').onclick = () => { $('whiteEnabledInput').checked = bookState.enabled; openModal('whiteSettingsModal') };
-    $('whiteSave').onclick = () => { bookState.enabled = $('whiteEnabledInput').checked; saveBook(); closeModal('whiteSettingsModal'); renderBook(); bookToast("Settings saved") };
+    function openAllowlist() {
+        if (!registrationWallet() || !bookStore.current()) { toast('Connect a verified wallet to manage its allowlist', 'warning', 'Address book'); return; }
+        $('whiteEnabledInput').checked = bookState.enabled; openModal('whiteSettingsModal');
+    }
+    $('whiteSettings').onclick = openAllowlist;
+    $('whiteSave').onclick = async () => {
+        if (!registrationWallet() || !bookStore.current()) return;
+        const enabled = $('whiteEnabledInput').checked;
+        const snapshot = localBookConfirmationSnapshot();
+        if (bookState.enabled && !enabled) {
+            const accepted = await confirmAction({ title: 'Disable local allowlist?', message: 'Transfers will no longer be limited to approved contacts for this wallet and network', tone: 'warning', confirmLabel: 'Disable allowlist', signal: bookLifecycle.signal });
+            if (!accepted || !confirmLocalBookUnchanged(snapshot)) return;
+        }
+        bookState.enabled = enabled;
+        if (!saveBook()) return;
+        closeModal('whiteSettingsModal'); renderBook(); recordSecurity('Allowlist updated', enabled ? 'Local restriction enabled' : 'Local restriction disabled', enabled ? 'success' : 'warning'); bookToast('Settings saved');
+    };
     function pickerAssets() {
         if (transferMode === 'manyOne') return [...new Set(rows.map(r => r.asset))];
         return [pickerRow ? rowToken(pickerRow) : token()];
     }
     function openAddressPicker(row) {
+        if (!registrationWallet() || !bookStore.current()) { toast('Connect your wallet to access its saved recipients', 'info', 'Address book'); return; }
         pickerRow = row; $('pickerSearch').value = ''; $('pickerOnlyWhite').checked = bookState.enabled; $('pickerOnlyWhite').disabled = bookState.enabled;
         $('pickerDescription').textContent = "Addresses compatible with " + pickerAssets().join(', ') + " on Solana" + (bookState.enabled ? " Allowlist enabled for all assets" : '');
         renderPicker(); openModal('addressPickerModal');
@@ -951,7 +1192,7 @@ export function initializeSolventify() {
         for (const c of list) {
             const b = bookEl('button', undefined, 'picker-item'); b.type = 'button'; const info = bookEl('div', undefined, 'picker-label'); info.append(bookEl('strong', c.label), bookEl('small', c.address)); b.append(svgIcon('book'), info);
             if (assets.every(a => bookState.contacts.some(other => other.address === c.address && compatible(other, a) && other.white))) { const white = bookEl('span', undefined, 'book-approved'); white.append(svgIcon('check')); white.title = "Included in allowlist"; b.append(white) } b.append(svgIcon('right'));
-            b.onclick = () => { const r = pickerRow, shared = transferMode === 'manyOne' && r === currentDraft().recipient; if (!r || (!shared && !rows.includes(r))) return; const index = rows.indexOf(r); r.address = c.address; closeModal('addressPickerModal'); pickerRow = null; if (shared) { $('sharedRecipientField').replaceChildren(makeAddressField(r, "Shared recipient address")); $('sharedRecipientField').querySelector('input')?.focus(); refresh() } else { renderRows(); $('recipients').children[index]?.querySelector('.address-field-wrap input')?.focus() } toast("Address selected: " + c.label) }; root.append(b);
+            b.onclick = () => { if (!registrationWallet() || !bookStore.current() || !bookState.contacts.includes(c)) return; const r = pickerRow, shared = transferMode === 'manyOne' && r === currentDraft().recipient; if (!r || (!shared && !rows.includes(r))) return; const index = rows.indexOf(r); r.address = c.address; closeModal('addressPickerModal'); pickerRow = null; if (shared) { $('sharedRecipientField').replaceChildren(makeAddressField(r, "Shared recipient address")); $('sharedRecipientField').querySelector('input')?.focus(); refresh() } else { renderRows(); $('recipients').children[index]?.querySelector('.address-field-wrap input')?.focus() } toast("Address selected: " + c.label) }; root.append(b);
         }
     }
     $('pickerSearch').oninput = renderPicker; $('pickerOnlyWhite').onchange = renderPicker; $('pickerManage').onclick = () => { closeModal('addressPickerModal'); pickerRow = null; showView('addresses') };
@@ -959,24 +1200,217 @@ export function initializeSolventify() {
     ['bookCurrency', 'bookWhite', 'bookType', 'bookSearch'].forEach(id => $(id).addEventListener(id === 'bookSearch' ? 'input' : 'change', () => { bookSelected.clear(); renderBook() }));
     $('bookSelectAll').onchange = () => { visibleBook().forEach(c => $('bookSelectAll').checked ? bookSelected.add(c.id) : bookSelected.delete(c.id)); renderBook() };
     $('bookDeleteSelected').onclick = () => deleteBook(visibleBook().filter(c => bookSelected.has(c.id)).map(c => c.id));
-    $('bookSync').onclick = () => toast("Remote synchronization is not yet available. Your addresses are stored locally");
-    $('bookExport').onclick = () => {
+    // Wallet-gated local registration and optional remote backup
+    function registrationWallet() {
+        if (controllerDisposed || walletBusy || !wallet || !walletAddress || !validAddress(walletAddress)) return null;
+        if (!idleSession?.check() || !walletMonitor?.check() || !bookStore.current()) return null;
+        if (bookStore.key === null) return null;
+        return { provider: wallet, address: walletAddress };
+    }
+    function updateBookRegistrationAccess() {
+        bookSyncBridge?.updateAddressRegistrationAccess();
+        const disabled = !bookSyncBridge?.isWalletConnected();
+        document.querySelectorAll('[data-book-registration]').forEach(button => { button.disabled = disabled; });
+        if ($('whiteSettings')) $('whiteSettings').disabled = disabled;
+        if ($('whiteSave')) $('whiteSave').disabled = disabled;
+        if ($('securityAllowlist')) $('securityAllowlist').disabled = disabled;
+        if (disabled && $('bookDeleteSelected')) $('bookDeleteSelected').disabled = true;
+        if (disabled && $('bookExport')) { $('bookExport').disabled = true; if ($('bookExport').tagName === 'SELECT') svSelectSync($('bookExport')); }
+        if ($('securityMigrate')) $('securityMigrate').disabled = disabled || !bookStore.canMigrate();
+    }
+    bookSyncBridge = setupAddressBookSync({
+        apiUrl: import.meta.env.VITE_API_URL || '',
+        getStorageKey: () => bookStore.current() ? bookStore.key : null,
+        config: APP_CONFIG,
+        getWallet: registrationWallet,
+        getBook: () => bookState,
+        applyBook: next => {
+            if (!saveBook(next)) throw new Error('Local storage write failed');
+            bookSelected.clear(); renderBook(); refresh();
+        },
+
+        notify: (message, type, securityCode) => {
+            toast(message, type, 'Address book');
+
+            if (securityCode) {
+                recordSecurity(
+                    'Wallet signing',
+                    message,
+                    'warning'
+                );
+            } else if (type === 'success') {
+                recordSecurity(
+                    'Address backup',
+                    'Backup operation completed',
+                    'success'
+                );
+            } else if (type === 'error') {
+                recordSecurity(
+                    'Address backup',
+                    'Backup operation could not be completed',
+                    'warning'
+                );
+            }
+        },
+
+        // notify: (message, type) => {
+        //     toast(message, type, 'Address book');
+        //     if (type === 'success') recordSecurity('Address backup', 'Backup operation completed', 'success');
+        //     else if (type === 'error') recordSecurity('Address backup', 'Backup operation could not be completed', 'warning');
+        // },
+        syncSelect: select => svSelectSync(select)
+    });
+
+    const BOOK_FILE_BYTES = IMPORT_MAX_BYTES;
+    const BOOK_MAX_CONTACTS = IMPORT_MAX_CONTACTS;
+    let importBusy = false;
+    const importSelect = $('bookImport'), importFile = $('bookImportFile');
+    if (importSelect && importFile) {
+        listen(importSelect, 'change', () => {
+            const format = importSelect.value;
+            importSelect.value = '';
+            svSelectSync(importSelect);
+            if (importBusy || !['json', 'csv'].includes(format)) return;
+            importRegistrationSession = bookSyncBridge?.captureRegistrationSession() ?? null;
+            if (!importRegistrationSession) return;
+            importFormat = format;
+            importFile.accept = format === 'json' ? '.json,application/json' : '.csv,text/csv';
+            importFile.value = '';
+            importFile.click();
+        });
+        listen(importFile, 'change', async () => {
+            const file = importFile.files?.[0], session = importRegistrationSession, format = importFormat;
+            importRegistrationSession = null;
+            importFormat = '';
+            importFile.value = '';
+            if (importBusy || !file || !session || !bookSyncBridge?.requireConnectedWallet(session)) return;
+            const signal = bookLifecycle.signal;
+            importBusy = true;
+            try {
+                if (file.size > BOOK_FILE_BYTES) throw Error("The file exceeds 512 KB");
+                if (!['json', 'csv'].includes(format)) throw Error("Select an import format first");
+                const text = await file.text();
+                if (signal.aborted || !bookSyncBridge?.requireConnectedWallet(session)) return;
+                const snapshot = localBookConfirmationSnapshot();
+                const config = {
+                    network: APP_CONFIG.network, currencies: BOOK_TOKENS,
+                    knownMints: Object.values(APP_CONFIG.assets ?? {}).map(asset => asset.mint).filter(Boolean)
+                };
+                const records = parseAddressImport(text, format, config.network);
+                const plan = planAddressImport(records, bookState, config);
+                const selected = await reviewAddressImport(plan, signal);
+                if (selected === null || signal.aborted || !bookSyncBridge?.requireConnectedWallet(session)) return;
+                // Revalidate the same book, wallet, network and storage snapshot before committing.
+                if (!confirmLocalBookUnchanged(snapshot)) return;
+                const result = applyAddressImport(plan, bookState, selected, APP_CONFIG.network);
+                if (!result.added && !result.updated) return;
+                if (!saveBook(result.book)) return;
+                bookSelected.clear(); renderBook(); refresh();
+                const parts = [result.added + " new address(es) imported", result.updated + " updated", result.skipped + " skipped"];
+                const needsReview = plan.counts.invalid || plan.counts.conflict || plan.counts.limit;
+                toast(parts.join(' '), needsReview ? 'warning' : 'success', "Import completed");
+            } catch (error) {
+                if (!signal.aborted) toast(error instanceof Error && /^[A-Za-z][A-Za-z0-9 ,:;()._-]{0,165}$/.test(error.message) ? error.message : "Unable to import addresses. Review the file format", 'error', "Address import");
+            } finally { importBusy = false; }
+        });
+    }
+    function exportBook(format) {
+        if (!registrationWallet() || !bookStore.current()) return;
         const shown = visibleBook(), chosen = shown.filter(c => bookSelected.has(c.id)), data = chosen.length ? chosen : shown;
-        if (!data.length) return;
-        const escape = value => { let s = String(value); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"' };
-        const lines = [["Label", "Currency", "Address", "Network", "Allowlist", "Origin", "Modified"], ...data.map(c => [c.label, c.currency === 'ALL' ? 'Universal' : c.currency, c.address, 'Solana', c.white ? "Yes" : 'No', c.origin, c.updated])].map(row => row.map(escape).join(',')).join('\r\n');
-        const url = URL.createObjectURL(new Blob(['\uFEFF', lines], { type: 'text/csv;charset=utf-8;' })), a = bookEl('a'); a.href = url; a.download = "solventify-addresses.csv"; document.body.append(a); a.click(); a.remove(); scheduleTimeout(() => URL.revokeObjectURL(url), 1000); toast("The CSV file download has started.", 'success', "Address export");
-    };
+        if (!data.length || !['json', 'csv'].includes(format)) return;
+        let content, mime;
+        if (format === 'json') {
+            content = JSON.stringify({
+                schemaVersion: 1,
+                network: APP_CONFIG.network,
+                addresses: data.map(c => ({
+                    label: c.label, currency: c.currency, address: c.address,
+                    network: APP_CONFIG.network, origin: c.origin
+                }))
+            }, null, 2);
+            mime = 'application/json;charset=utf-8';
+        } else {
+            const escape = value => {
+                let s = String(value);
+                if (/^\s*[=+\-@]|^[\t\r\n]/.test(s)) s = "'" + s;
+                return '"' + s.replace(/"/g, '""') + '"';
+            };
+            const lines = [["Label", "Currency", "Address", "Network", "Allowlist", "Origin", "Modified"],
+            ...data.map(c => [c.label, c.currency === 'ALL' ? 'Universal' : c.currency, c.address, networkLabel(), c.white ? "Yes" : "No", c.origin, c.updated])]
+                .map(row => row.map(escape).join(',')).join('\r\n');
+            content = '\uFEFF' + lines;
+            mime = 'text/csv;charset=utf-8';
+        }
+        const url = URL.createObjectURL(new Blob([content], { type: mime })), a = bookEl('a');
+        a.href = url; a.download = "solventify-addresses" + format;
+        document.body.append(a); a.click(); a.remove();
+        scheduleTimeout(() => URL.revokeObjectURL(url), 1000);
+        toast("The address file download has started", 'success', "Address export");
+    }
+    const exportControl = $('bookExport');
+    if (exportControl?.tagName === 'SELECT') {
+        listen(exportControl, 'change', () => {
+            const format = exportControl.value;
+            exportControl.value = '';
+            svSelectSync(exportControl);
+            exportBook(format);
+        });
+    } else if (exportControl) {
+        exportControl.onclick = () => exportBook('csv');
+    }
 
     $('asset').onchange = () => {
         drafts.oneMany.asset = token();
         if (transferMode !== 'oneMany') { refresh(); return; }
-        let cleared = false;
-        for (const row of rows) if (clearIncompatibleAmount(row)) cleared = true;
+        const cleared = rows.filter(clearIncompatibleAmount);
         renderRows();
-        if (cleared) toast("Amounts with incompatible decimal precision have been cleared. Enter a new amount for " + token() + '.', 'warning', "Incompatible amount");
+        for (const row of cleared) transferValidation.touch(transferFieldName(row, 'amount'));
     };
     $('add').onclick = addTransferRow; $('clear').onclick = resetTransfer;
+    // Persist only the preferred provider and inactivity metadata
+    function idlePolicy() {
+        return {
+            timeoutMs: securityPreferences.idleMinutes === null ? APP_CONFIG.walletIdleTimeoutMs : securityPreferences.idleMinutes * 60000,
+            warningMs: securityPreferences.sessionWarning ? SECURITY_CONFIG.warningMs : 0, autoReconnect: securityPreferences.autoReconnect
+        };
+    }
+    idleSession = createIdleSession({
+        storageKey: WALLET_KEY, ...idlePolicy(), providers: WALLET_NAMES,
+        onEnd: handleIdleEnd, onWarning: renderIdleWarning
+    });
+    // Connection and signatures use the same registered Wallet Standard instance
+    async function connectionWithTimeout(adapter, provider, silent, expectedAddress) {
+        const controller = new AbortController();
+        let timer;
+        let onAbort;
+        try {
+            return await Promise.race([
+                Promise.resolve().then(() => adapter({
+                    provider, network: APP_CONFIG.network,
+                    silent, expectedAddress, signal: controller.signal
+                })),
+                new Promise((_, reject) => {
+                    onAbort = () => { controller.abort(); reject(new WalletOperationError('UNAVAILABLE')); };
+                    lifecycle.signal.addEventListener('abort', onAbort, { once: true });
+                    timer = scheduleTimeout(() => {
+                        controller.abort(); reject(new WalletOperationError('TIMEOUT'));
+                    }, silent ? 8000 : 60000);
+                    if (lifecycle.signal.aborted) onAbort();
+                })
+            ]);
+        } finally {
+            if (timer !== undefined) cancelTimeout(timer);
+            if (onAbort) lifecycle.signal.removeEventListener('abort', onAbort);
+        }
+    }
+    function restoreWalletConnection() {
+        const preference = idleSession.getRemembered();
+        const provider = preference?.provider;
+        // Custom adapters retain their own connection lifecycle
+        if (securityPreferences.autoReconnect && provider && !controllerDisposed && !wallet && !walletBusy && typeof INTEGRATION.connectWallet !== 'function') {
+            void selectWallet(provider, true);
+        }
+    }
     function setWalletMessage(message = '') {
         $('walletMessage').textContent = message; $('walletMessage').hidden = !message;
     }
@@ -984,48 +1418,175 @@ export function initializeSolventify() {
         walletBusy = busy;
         document.querySelectorAll('[data-wallet]').forEach(button => { button.disabled = busy; });
         $('disconnect').disabled = busy;
+        updateBookRegistrationAccess();
     }
-    async function selectWallet(provider) {
-        if (walletBusy) return;
-        if (wallet === provider && walletAddress) { await refreshAccountData(); closeModal('walletModal'); return; }
-        if (wallet && wallet !== provider) { setWalletMessage("Disconnect the current wallet before choosing another"); toast("Disconnect the current wallet before choosing another.", 'warning', "Wallet connected"); return; }
-        if (typeof INTEGRATION.connectWallet !== 'function') {
-            setWalletMessage("Wallet connection integration pending"); toast("Wallet connections are not yet integrated.", 'warning', "Wallet unavailable"); return;
+    function invalidateAddressRegistration() {
+        addressRegistrationSession = null;
+        bulkRegistrationSession = null;
+        importRegistrationSession = null;
+        importFormat = '';
+        addressValidation.reset(); bulkValidation.reset();
+        bookLifecycle.abort(); bookLifecycle = new AbortController();
+        transferGuard.invalidate();
+        bookSyncBridge?.invalidate();
+    }
+    function closeAccountModals() {
+        for (const id of ['reviewModal', 'addressModal', 'bulkAddressModal', 'whiteSettingsModal', 'addressPickerModal']) {
+            if ($(id)?.hidden === false) closeModal(id);
         }
+    }
+    function clearWalletSession(keepPreference = false) {
+        idleSession?.stop(!keepPreference);
+        walletMonitor?.dispose(); walletMonitor = null;
+        ++accountLoadVersion;
+        clearAccountData();
+        if (wallet) releaseStandardConnection(wallet);
+        wallet = null; walletAddress = null;
+        closeScopedBook();
+        invalidateAddressRegistration(); closeAccountModals();
+        // Unsubmitted drafts must not be reused under another account
+        for (const draft of Object.values(drafts)) { draft.rows = [emptyRow()]; draft.recipient = { address: '' }; }
+        rows = currentDraft().rows; renderTransferMode(); renderBook(); renderBookScope();
+        setConnectLabel("Connect wallet");
+        $('disconnect').hidden = true;
+        refresh();
+        if ($('history').classList.contains('active')) renderHistory();
+    }
+    function handleIdleEnd(reason) {
+        if (controllerDisposed || !wallet) return;
+        const context = accountContext();
+        const connection = injectedProvider(context.provider);
+        const operation = ++walletOperationVersion;
+        setWalletBusy(true);
+        clearWalletSession(true);
+        for (const id of ['reviewModal', 'addressModal', 'bulkAddressModal', 'walletModal']) {
+            if ($(id)?.hidden === false) closeModal(id);
+        }
+        const message = reason === 'inactive'
+            ? "Your wallet was disconnected due to inactivity. Reconnect to continue"
+            : "Your wallet session changed or was cleared. Reconnect to continue";
+        toast(message, 'warning', "Wallet disconnected");
+        addNotification({ title: "Wallet disconnected", message, type: 'wallet' });
+        recordSecurity("Wallet session ended", message, "warning");
+        if (reason !== 'inactive') {
+            setWalletBusy(false);
+            return;
+        }
+        // Clear app access immediately, even if the extension does not respond
+        void disconnectAdapterWithTimeout(context, connection).catch(() => { }).finally(() => {
+            if (!controllerDisposed && operation === walletOperationVersion) setWalletBusy(false);
+        });
+    }
+    async function disconnectAdapterWithTimeout(context, connection) {
+        const adapter = INTEGRATION.disconnectWallet || (() => disconnectMessageWallet({ ...context, connection }));
+        let timer;
+        let onAbort;
+        try {
+            await Promise.race([
+                Promise.resolve().then(() => adapter(context)),
+                new Promise((_, reject) => {
+                    onAbort = () => reject(new Error("Wallet disconnection cancelled"));
+                    lifecycle.signal.addEventListener('abort', onAbort, { once: true });
+                    timer = scheduleTimeout(() => reject(new Error("Wallet disconnection timed out")), 5000);
+                    if (lifecycle.signal.aborted) onAbort();
+                })
+            ]);
+        } finally {
+            if (timer !== undefined) cancelTimeout(timer);
+            if (onAbort) lifecycle.signal.removeEventListener('abort', onAbort);
+        }
+    }
+    function monitorLost(issue) {
+        if (controllerDisposed || !wallet) return;
+        ++walletOperationVersion;
+        setWalletBusy(true);
+        clearWalletSession();
+        setWalletBusy(false);
+        const problem = walletIssue(issue);
+        toast(problem.message, problem.type, 'Wallet disconnected');
+        addNotification({ title: 'Wallet disconnected', message: problem.message, type: 'wallet' });
+        recordSecurity('Wallet connection lost', problem.message, 'warning');
+    }
+    async function selectWallet(provider, silent = false) {
+        if (controllerDisposed || walletBusy || !WALLET_NAMES.includes(provider)) return;
+        const preference = silent ? idleSession.getRemembered() : null;
+        if (silent && preference?.provider !== provider) return;
+        if (wallet && !idleSession.check()) return;
+        if (wallet === provider && walletAddress) { await refreshAccountData(); closeModal('walletModal'); return; }
+        if (wallet && wallet !== provider) { setWalletMessage("Disconnect the current wallet before choosing another"); toast("Disconnect the current wallet before choosing another", 'warning', "Wallet connected"); return; }
+        const operation = ++walletOperationVersion;
+        const isCurrent = () => !controllerDisposed && operation === walletOperationVersion;
+        const connectAdapter = INTEGRATION.connectWallet || connectMessageWallet;
+        invalidateAddressRegistration();
         setWalletBusy(true); setWalletMessage('');
         try {
-            const result = await INTEGRATION.connectWallet({ provider, network: APP_CONFIG.network });
+            const result = await connectionWithTimeout(connectAdapter, provider, silent, preference?.address);
+            if (!isCurrent()) return;
             if (!result || typeof result.address !== 'string' || !validAddress(result.address)) throw new Error("Invalid wallet address");
+            if (silent && (preference.address !== result.address || !idleSession.resume(preference))) {
+                releaseStandardConnection(provider);
+                idleSession.forgetRemembered(preference);
+                recordSecurity('Reconnection blocked', 'Previously authorized account or session changed', 'warning');
+                return;
+            }
             ++accountLoadVersion; clearAccountData(); wallet = provider; walletAddress = result.address;
+            walletSigner(provider, walletAddress, isCurrent).assertCurrent();
+            if (!silent && !idleSession.start(provider, walletAddress)) throw new WalletOperationError('UNAVAILABLE');
+            walletMonitor = createWalletMonitor({
+                provider, address: walletAddress, pollMs: SECURITY_CONFIG.walletPollMs,
+                onLost: issue => { if (isCurrent()) monitorLost(issue); }
+            });
+            if (!walletMonitor.check() || !isCurrent()) return;
+            openScopedBook();
+            recordSecurity(silent ? 'Wallet reconnected' : 'Wallet connected', 'Active wallet account verified', 'success');
             setConnectLabel(wallet, true); $('disconnect').hidden = false; refresh();
-            closeModal('walletModal'); toast(provider + " is now connected to Solventify.", 'success', "Wallet connected");
-            addNotification({ title: "Wallet connected", message: provider + " is now connected to Solventify", type: 'wallet' });
-            await refreshAccountData();
-        } catch (_) {
-            setWalletMessage("Unable to connect the wallet. Check its availability and try again");
-            toast("Check its availability and try again.", 'error', "Unable to connect wallet");
-        } finally { setWalletBusy(false); }
+            if (!silent) {
+                closeModal('walletModal'); toast(provider + " is now connected to Solventify", 'success', "Wallet connected");
+                addNotification({ title: "Wallet connected", message: provider + " is now connected to Solventify", type: 'wallet' });
+            }
+            setWalletBusy(false); renderBook(); renderBookScope();
+            try { await refreshAccountData(); } catch (_) { if (isCurrent()) recordSecurity('Account data unavailable', 'Account data could not be refreshed', 'warning'); }
+        } catch (error) {
+            if (!isCurrent()) return;
+            if (wallet) clearWalletSession();
+            else releaseStandardConnection(provider);
+            if (silent && preference) idleSession.forgetRemembered(preference);
+            const problem = normalizeWalletError(error, navigator.onLine);
+            recordSecurity('Wallet connection not completed', problem.message, problem.type === 'info' ? 'info' : 'warning');
+            if (!silent) { setWalletMessage(problem.message); toast(problem.message, problem.type, 'Wallet connection'); }
+        } finally {
+            if (isCurrent()) {
+                setWalletBusy(false);
+                renderBook(); renderBookScope();
+                bookSyncBridge?.offerRestore();
+            }
+        }
     }
     async function disconnectWallet() {
         if (walletBusy || !wallet) return;
+        const context = accountContext();
+        const connection = injectedProvider(context.provider);
+        const operation = ++walletOperationVersion;
+        const isCurrent = () => !controllerDisposed && operation === walletOperationVersion;
         setWalletBusy(true); setWalletMessage('');
+        clearWalletSession();
         try {
-            if (typeof INTEGRATION.disconnectWallet !== 'function') {
-                setWalletMessage("Adapter disconnection is not yet integrated"); toast("The disconnection adapter is not yet integrated.", 'warning', "Disconnection unavailable"); return;
-            }
-            await INTEGRATION.disconnectWallet(accountContext());
-            ++accountLoadVersion; clearAccountData(); wallet = null; walletAddress = null;
-            setConnectLabel("Connect wallet"); $('disconnect').hidden = true; refresh();
-            if ($('history').classList.contains('active')) renderHistory();
-            closeModal('walletModal'); toast("The wallet has been disconnected from Solventify.", 'success', "Wallet disconnected");
+            await disconnectAdapterWithTimeout(context, connection);
+            if (!isCurrent()) return;
+            closeModal('walletModal'); toast("The wallet has been disconnected from Solventify", 'success', "Wallet disconnected");
             addNotification({ title: "Wallet disconnected", message: "The wallet has been disconnected from Solventify", type: 'wallet' });
-        } catch (_) { setWalletMessage("Unable to disconnect wallet"); toast("Unable to disconnect wallet.", 'error', "Disconnection error"); }
-        finally { setWalletBusy(false); }
+            recordSecurity("Wallet disconnected", "Session ended by the user");
+        } catch (_) {
+            if (!isCurrent()) return;
+            setWalletMessage("Wallet session cleared. Check the wallet extension");
+            toast("Solventify cleared its local session. Check the wallet extension", 'warning', "Disconnection incomplete");
+        }
+        finally { if (isCurrent()) setWalletBusy(false); }
     }
     $('connect').onclick = () => toggleHeaderPopover('walletModal');
     document.querySelectorAll('[data-wallet]').forEach(button => button.onclick = () => selectWallet(button.dataset.wallet));
     $('disconnect').onclick = disconnectWallet;
-    if ($('import')) $('import').onclick = () => $('csv').click(); $('csv').onchange = async () => { let file = $('csv').files[0]; if (!file) return; try { if (transferMode !== 'oneMany') throw Error("Import this CSV from the single-asset mode"); if (file.size > APP_CONFIG.maxCsvBytes) throw Error("The file exceeds the size limit"); let lines = (await file.text()).replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim()); if (/^(direcci[oó]n|address|wallet)[,;]/i.test(lines[0] || '')) lines.shift(); if (!lines.length || lines.length > APP_CONFIG.maxTransferRows) throw Error("The CSV must contain between 1 and " + APP_CONFIG.maxTransferRows + " recipients"); let parsed = lines.map((line, i) => { let cells = line.split(line.includes(';') ? ';' : ',').map(x => x.trim().replace(/^"|"$/g, '')); if (cells.length !== 2) throw Error("CSV row " + (i + 1) + ": two columns are required"); const text = normalizeAmountDraft(cells[1], token()); const amount = text === null ? null : amountModelValue(text); if (amount === null || units(amount, token()) === null || units(amount, token()) <= 0n) throw Error("CSV row " + (i + 1) + ": invalid decimal amount"); return { address: cells[0], amount } }); if (wallet && hasBalance(token()) && parsed.reduce((sum, r) => sum + units(r.amount, token()), 0n) > balances[token()]) throw Error("The CSV total exceeds the available balance of " + token()); rows = parsed; currentDraft().rows = rows; renderRows(); toast(rows.length + " recipients. Review the details before continuing.", 'success', "CSV imported") } catch (e) { showError(e.message); toast(e.message, 'error', "Unable to import CSV") } finally { $('csv').value = '' } };
+    if ($('import')) $('import').onclick = () => $('csv').click(); $('csv').onchange = async () => { let file = $('csv').files[0]; if (!file) return; try { if (transferMode !== 'oneMany') throw Error("Import this CSV from the single-asset mode"); if (file.size > APP_CONFIG.maxCsvBytes) throw Error("The file exceeds the size limit"); let lines = (await file.text()).replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim()); if (/^(direcci[oó]n|address|wallet)[,;]/i.test(lines[0] || '')) lines.shift(); if (!lines.length || lines.length > APP_CONFIG.maxTransferRows) throw Error("The CSV must contain between 1 and " + APP_CONFIG.maxTransferRows + " recipients"); let parsed = lines.map((line, i) => { let cells = line.split(line.includes(';') ? ';' : ',').map(x => x.trim().replace(/^"|"$/g, '')); if (cells.length !== 2) throw Error("CSV row " + (i + 1) + ": two columns are required"); const text = normalizeAmountDraft(cells[1], token()); const amount = text === null ? null : amountModelValue(text); if (amount === null || units(amount, token()) === null || units(amount, token()) <= 0n) throw Error("CSV row " + (i + 1) + ": invalid decimal amount"); return { address: cells[0], amount } }); if (wallet && hasBalance(token()) && parsed.reduce((sum, r) => sum + units(r.amount, token()), 0n) > balances[token()]) throw Error("The CSV total exceeds the available balance of " + token()); rows = parsed; currentDraft().rows = rows; renderRows(); toast(rows.length + " recipients. Review the details before continuing", 'success', "CSV imported") } catch (e) { showError(e.message); toast(e.message, 'error', "Unable to import CSV") } finally { $('csv').value = '' } };
     $('review').onclick = reviewTransfer; $('confirm').onclick = confirmTransfer;
     document.querySelectorAll('[data-close]').forEach(b => b.onclick = () => closeModal(b.dataset.close)); document.querySelectorAll('[data-view]').forEach(b => b.onclick = () => b.dataset.view === 'send' ? startNewTransfer() : showView(b.dataset.view)); document.querySelectorAll('.modal-backdrop').forEach(m => m.addEventListener('click', e => { if (e.target === m) closeModal(m.id) })); listen(document, 'keydown', e => { const m = [...document.querySelectorAll('.modal-backdrop')].find(x => !x.hidden); if (!m) return; if (e.key === 'Escape') closeModal(m.id); if (e.key === 'Tab') { const f = [...m.querySelectorAll('a[href],button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex="0"]')].filter(el => !el.closest('[hidden]') && el.getClientRects().length); if (e.shiftKey && document.activeElement === f[0]) { e.preventDefault(); f.at(-1).focus() } else if (!e.shiftKey && document.activeElement === f.at(-1)) { e.preventDefault(); f[0].focus() } } });
     $('transferMenuToggle').onclick = () => {
@@ -1166,7 +1727,9 @@ export function initializeSolventify() {
 
     // Read-only RPC checks
     function setRpcState(next) {
+        const previous = rpcState;
         rpcState = next;
+        if (previous !== next && ['wrongNetwork', 'unavailable', 'invalidConfig'].includes(next)) recordSecurity('RPC check', RPC_STATUS[next].detail, 'warning');
         const state = RPC_STATUS[next], button = $('rpcStatus');
         button.dataset.state = next;
         $('rpcValue').textContent = state.label;
@@ -1243,7 +1806,8 @@ export function initializeSolventify() {
                 message: online ? "The browser is back online" : "The browser reports no Internet connection",
                 type: 'network'
             });
-            toast(online ? "The browser is back online." : "Check your Internet connection.", online ? 'success' : 'warning', online ? "Connection restored" : "Offline");
+            toast(online ? "The browser is back online" : "Check your Internet connection", online ? 'success' : 'warning', online ? "Connection restored" : "Offline");
+            recordSecurity(online ? "Connection restored" : "Network offline", online ? "The browser is back online" : "New transfer submission must remain blocked", online ? "success" : "warning");
             previousOnlineStatus = online;
         }
         $('connectionStatus').dataset.state = online ? 'online' : 'offline';
@@ -1290,7 +1854,7 @@ export function initializeSolventify() {
         }
         $('shareFeedback').hidden = false;
         $('shareFeedback').textContent = copied ? message : "Select and copy the text manually";
-        toast(copied ? message : "Select and copy the text manually.", copied ? 'success' : 'warning', copied ? "Copied to clipboard" : "Manual copy");
+        toast(copied ? message : "Select and copy the text manually", copied ? 'success' : 'warning', copied ? "Copied to clipboard" : "Manual copy");
         if (copied) {
             if (document.activeElement === $('shareManual')) $('shareCopyLink').focus();
             $('shareManualWrap').hidden = true;
@@ -1383,6 +1947,90 @@ export function initializeSolventify() {
     document.querySelectorAll('[data-network-name]').forEach(el => { el.textContent = '' + networkName(); });
     $('appVersion').textContent = 'V ' + APP_CONFIG.version;
     $('developerLink').href = APP_CONFIG.developerUrl;
+    function renderIdleWarning(remaining) {
+        const banner = $('securitySessionWarning');
+        if (!banner) return;
+        banner.hidden = remaining === null;
+        if (remaining !== null) {
+            const seconds = Math.ceil(remaining / 1000);
+            $('securitySessionTime').textContent = String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
+        }
+    }
+    function recordSecurity(title, message, tone = 'info') {
+        securityActivity.record(title, message, tone);
+        if ($('security')?.classList.contains('active')) renderSecurityActivity();
+    }
+    function renderSecurityActivity() {
+        const root = $('securityActivity'); if (!root) return;
+        root.replaceChildren();
+        const entries = securityActivity.list();
+        if (!entries.length) { root.append(bookEl('p', 'No security events in this session', 'security-meta')); return; }
+        for (const entry of entries) {
+            const item = bookEl('div', undefined, 'security-event'); item.dataset.tone = entry.tone;
+            const time = bookEl('time', new Date(entry.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+            time.dateTime = new Date(entry.time).toISOString();
+            item.append(bookEl('strong', entry.title), time, bookEl('p', entry.message)); root.append(item);
+        }
+    }
+    function renderSecurityPreferences() {
+        const select = $('securityIdleMinutes'); if (!select) return;
+        select.value = securityPreferences.idleMinutes === null ? '' : String(securityPreferences.idleMinutes);
+        select.options[0].textContent = 'App default (' + Math.round((APP_CONFIG.walletIdleTimeoutMs || 900000) / 60000 * 100) / 100 + ' min)';
+        svSelectSync(select);
+        $('securityAutoReconnect').checked = securityPreferences.autoReconnect;
+        $('securityWarn').checked = securityPreferences.sessionWarning;
+        $('securityNewRecipient').checked = securityPreferences.newRecipientWarning;
+        renderBookScope();
+    }
+    function applySecurityPreferences() {
+        const selected = $('securityIdleMinutes').value;
+        const next = {
+            idleMinutes: selected === '' ? null : Number(selected), autoReconnect: $('securityAutoReconnect').checked,
+            sessionWarning: $('securityWarn').checked, newRecipientWarning: $('securityNewRecipient').checked
+        };
+        if (!saveSecurityPreferences(next)) {
+            $('securityPreferencesStatus').textContent = 'Preferences could not be saved';
+            renderSecurityPreferences(); return;
+        }
+        securityPreferences = getSecurityPreferences(); idleSession.configure(idlePolicy());
+        transferGuard.invalidate(); closeAccountModals();
+        $('securityPreferencesStatus').textContent = 'Preferences saved';
+        recordSecurity('Security preferences updated', 'Local session preferences changed');
+        renderSecurityPreferences();
+    }
+    async function migrateLegacyBook() {
+        if (!registrationWallet() || !bookStore.canMigrate()) { toast('Copy is available only for an empty, newly scoped address book', 'warning', 'Address book'); return; }
+        const epoch = walletOperationVersion;
+        try {
+            const preview = bookStore.previewLegacy();
+            const accepted = await confirmAction({
+                title: 'Copy previous addresses?', message: 'Copy contacts into this wallet and network. The previous address book will remain unchanged. Allowlist approvals will not be copied',
+                confirmLabel: 'Copy addresses', tone: 'warning', signal: bookLifecycle.signal,
+                details: [{ label: 'Wallet', value: walletAddress }, { label: 'Network', value: APP_CONFIG.network }, { label: 'Contacts', value: preview.book.contacts.length }]
+            });
+            if (!accepted || epoch !== walletOperationVersion || !registrationWallet()) return;
+            bookState = bookStore.migrate(preview); transferGuard.invalidate(); bookSelected.clear();
+            renderBook(); renderBookScope(); refresh(); recordSecurity('Previous contacts copied', 'Contacts copied with allowlist approvals reset', 'success');
+            toast('Previous contacts copied. Review your allowlist', 'success', 'Address book');
+        } catch (_) { toast('The previous address book could not be copied. Existing data was not changed', 'error', 'Address book'); }
+    }
+    for (const id of ['securityIdleMinutes', 'securityAutoReconnect', 'securityWarn', 'securityNewRecipient']) listen($(id), 'change', applySecurityPreferences);
+    listen($('securityStayConnected'), 'click', event => { if (event.isTrusted) idleSession.renew(); });
+    listen($('securityDisconnectNow'), 'click', event => { if (event.isTrusted) void disconnectWallet(); });
+    listen($('securityAllowlist'), 'click', openAllowlist);
+    listen($('securityMigrate'), 'click', () => { void migrateLegacyBook(); });
+    listen($('securityClearActivity'), 'click', () => { securityActivity.clear(); renderSecurityActivity(); });
+    listen(window, 'storage', event => {
+        if (event.key === SECURITY_CONFIG.storageKey || event.key === null) {
+            securityPreferences = getSecurityPreferences(); idleSession.configure(idlePolicy()); transferGuard.invalidate(); closeAccountModals(); renderSecurityPreferences();
+        }
+        if (bookStore.key && (event.key === bookStore.key || event.key === null)) {
+            invalidateAddressRegistration(); closeAccountModals();
+            bookState = bookStore.reload(); bookSelected.clear(); bookStorageAvailable = bookStore.status === 'ready';
+            renderBook(); renderBookScope(); refresh();
+            recordSecurity('Address book changed', 'Local storage changed in another tab. Review your addresses', 'warning');
+        }
+    });
     $('securityRun').onclick = () => { renderSecurity(); void checkRpcStatus(); };
 
     // Responsive navigation
@@ -1494,16 +2142,32 @@ export function initializeSolventify() {
             id: 'help-copy-email',
             type: copied ? 'success' : 'warning',
             title: copied ? "Email copied" : "Unable to copy",
-            message: copied ? email + " has been copied to the clipboard." : "Select and manually copy " + email + '.'
+            message: copied ? email + " has been copied to the clipboard" : "Select and manually copy " + email + ''
         });
     });
 
     closeMobileMenu(false);
+    setConnectLabel('Connect wallet');
+    $('disconnect').hidden = true;
     renderTransferMode();
     enhanceSelects();
+    updateBookRegistrationAccess();
     showView('home');
+    if (document.readyState === 'complete') scheduleTimeout(restoreWalletConnection, 0);
+    else listen(window, 'load', restoreWalletConnection, { once: true });
 
     return () => {
+        controllerDisposed = true;
+        ++walletOperationVersion;
+        idleSession?.dispose();
+        walletMonitor?.dispose();
+        if (wallet) releaseStandardConnection(wallet);
+        transferGuard.invalidate();
+        bookStore.close();
+        securityActivity.clear();
+        invalidateAddressRegistration();
+        bookSyncBridge?.dispose();
+        bookLifecycle.abort();
         lifecycle.abort();
         ++rpcRequestVersion;
         ++accountLoadVersion;

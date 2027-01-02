@@ -166,7 +166,7 @@ export function Header() {
                     </svg>
                   </span>
                   <strong>{"No notifications"}</strong>
-                  <p>{"Your alerts and updates will appear here."}</p>
+                  <p>{"Your alerts and updates will appear here"}</p>
                 </div>
                 <ul className="notification-list" id="notificationList" hidden />
               </div>
@@ -184,7 +184,7 @@ export function Header() {
               <h2 id="walletTitle">{"Connect wallet"}</h2>
               <button className="close" data-close="walletModal" aria-label="Close" />
             </div>
-            <p>{"Select the wallet you want to connect."}</p>
+            <p>{"Select the wallet you want to connect"}</p>
             <p id="walletMessage" className="error" role="status" hidden />
             <div className="wallet-options">
               <button className="wallet-option" data-wallet="Phantom">

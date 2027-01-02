@@ -1,0 +1,207 @@
+.sv-confirm-dialog {
+    box-sizing: border-box;
+    width: min(500px, calc(100% - 32px));
+    max-width: none;
+    max-height: calc(100dvh - 32px);
+    margin: auto;
+    padding: 0;
+    border: 1px solid var(--line, #e2e6e3);
+    border-radius: 18px;
+    background: var(--paper, #fff);
+    color: var(--forest, #14251f);
+    font-family: inherit;
+    overflow: auto;
+    box-shadow: 0 24px 80px rgb(20 37 31 / 24%);
+}
+
+.sv-confirm-dialog::backdrop {
+    background: rgb(12 29 23 / 48%);
+    backdrop-filter: blur(2px);
+}
+
+.sv-confirm-dialog[open] {
+    animation: sv-confirm-enter 160ms ease-out;
+}
+
+.sv-confirm-panel {
+    padding: 24px;
+}
+
+.sv-confirm-header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 0 0 14px;
+}
+
+.sv-confirm-icon {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    flex: 0 0 44px;
+    border-radius: 12px;
+    background: var(--soft, #eff5f0);
+    color: var(--green, #286649);
+}
+
+.sv-confirm-icon .svg-icon {
+    width: 22px;
+    height: 22px;
+}
+
+.sv-confirm-dialog[data-tone="warning"] .sv-confirm-icon {
+    background: #fff4df;
+    color: #825310;
+}
+
+.sv-confirm-dialog[data-tone="danger"] .sv-confirm-icon {
+    background: #fbeeed;
+    color: var(--danger, #a53c39);
+}
+
+.sv-confirm-title {
+    flex: 1;
+    margin: 0;
+    font-size: 19px;
+    line-height: 1.35;
+    font-weight: 650;
+    letter-spacing: -.025em;
+    overflow-wrap: anywhere;
+}
+
+.sv-confirm-close {
+    display: grid;
+    place-items: center;
+    flex: 0 0 34px;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    color: var(--muted, #68716b);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    cursor: pointer;
+}
+
+.sv-confirm-close:hover {
+    background: #f1f4f2;
+}
+
+.sv-confirm-close .svg-icon {
+    width: 18px;
+    height: 18px;
+}
+
+.sv-confirm-message,
+.sv-confirm-note {
+    margin: 0;
+    color: var(--muted, #68716b);
+    font-size: 14px;
+    line-height: 1.65;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
+.sv-confirm-details {
+    display: grid;
+    margin: 18px 0;
+    padding: 4px 15px;
+    border: 1px solid var(--line, #e2e6e3);
+    border-radius: 12px;
+    background: #f7f9f7;
+}
+
+.sv-confirm-detail {
+    display: grid;
+    grid-template-columns: minmax(85px, 30%) minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+    padding: 11px 0;
+    font-size: 13px;
+    line-height: 1.45;
+}
+
+.sv-confirm-detail + .sv-confirm-detail {
+    border-top: 1px solid var(--line, #e2e6e3);
+}
+
+.sv-confirm-detail dt {
+    color: var(--muted, #68716b);
+}
+
+.sv-confirm-detail dd {
+    margin: 0;
+    text-align: right;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.sv-confirm-note {
+    margin-top: 16px;
+    padding: 11px 13px;
+    /* border-left: 2px solid #8b9b90; */
+    border-radius: 5px;
+    background: #f4f7f4;
+    font-size: 12px;
+}
+
+.sv-confirm-dialog[data-tone="warning"] .sv-confirm-note {
+    background: #fffbf3;
+    /* border-left-color: #c68b36; */
+}
+
+.sv-confirm-dialog[data-tone="danger"] .sv-confirm-note {
+    background: #fff6f5;
+    /* border-left-color: var(--danger, #19f500); */
+}
+
+.sv-confirm-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-top: 22px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line, #e2e6e3);
+}
+
+.sv-confirm-actions .btn {
+    min-width: 0;
+    min-height: 43px;
+    justify-content: center;
+    white-space: normal;
+    text-align: center;
+    cursor: pointer;
+}
+
+.sv-confirm-dialog[data-tone="danger"] .sv-confirm-accept {
+    background: var(--danger, #a53c39);
+    border-color: var(--danger, #a53c39);
+    color: #fff;
+}
+
+.sv-confirm-dialog[data-tone="danger"] .sv-confirm-accept:hover {
+    background: #87302e;
+    border-color: #87302e;
+}
+
+.sv-confirm-dialog button:focus-visible {
+    outline: 2px solid var(--ink, #028496);
+    outline-offset: 3px;
+}
+
+@keyframes sv-confirm-enter {
+    from { opacity: 0; transform: translateY(6px) scale(.985); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@media (max-width: 400px) {
+    .sv-confirm-panel { padding: 18px; }
+    .sv-confirm-detail { grid-template-columns: 1fr; gap: 4px; }
+    .sv-confirm-detail dd { text-align: left; }
+    .sv-confirm-actions { grid-template-columns: 1fr; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .sv-confirm-dialog[open] { animation: none; }
+}

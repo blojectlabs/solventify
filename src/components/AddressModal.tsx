@@ -10,15 +10,15 @@ export function AddressModal() {
             </svg>
           </button>
         </div>
-        <form id="addressForm" className="book-form">
+        <form id="addressForm" className="book-form" noValidate>
           <label className="book-field">
             {"Address label"}
-            <input id="addressLabel" minLength={4} maxLength={20} placeholder="e.g. Main wallet" required autoComplete="off" />
+            <input id="addressLabel" aria-label="Address label" placeholder="e.g. Main wallet" required autoComplete="off" />
           </label>
           <div className="book-inline">
             <label className="book-field">
               {"Currency"}
-              <select className="sv-select" id="addressCurrency" defaultValue="SOL">
+              <select className="sv-select" id="addressCurrency" aria-label="Currency" defaultValue="SOL">
                 <option>{"SOL"}</option>
                 <option>{"USDC"}</option>
                 <option>{"BOCE"}</option>
@@ -35,7 +35,7 @@ export function AddressModal() {
           </label>
           <label className="book-field">
             {"Public address"}
-            <input id="addressValue" required maxLength={44} placeholder="Enter Solana address" autoComplete="off" spellCheck={false} />
+            <input id="addressValue" aria-label="Public address" required autoCapitalize="none" placeholder="Enter Solana address" autoComplete="off" spellCheck={false} />
           </label>
           <label className="book-check">
             <input type="checkbox" id="addressHasOrigin" />
@@ -43,7 +43,7 @@ export function AddressModal() {
           </label>
           <label className="book-field" id="originWrap" hidden>
             {"Origin"}
-            <input id="addressOrigin" maxLength={60} placeholder="e.g. Personal wallet or exchange" />
+            <input id="addressOrigin" aria-label="Origin" disabled placeholder="e.g. Personal wallet or exchange" />
           </label>
           <label className="book-check">
             <input type="checkbox" id="addressWhite" />

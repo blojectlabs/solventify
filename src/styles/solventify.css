@@ -73,6 +73,12 @@ button {
     text-decoration: none;
 }
 
+#connect svg {
+    width: 25px !important;
+    height: 25px !important;
+    flex-shrink: 0;
+}
+
 .shell {
     min-height: 100vh;
     display: grid;
@@ -664,7 +670,7 @@ p {
 .error {
     color: var(--danger);
     background: #fff4f2;
-    border-left: 3px solid #c55f58;
+    /* border-left: 3px solid #c55f58; */
     padding: 10px 12px;
     margin-top: 12px;
     font-size: 12px;

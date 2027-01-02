@@ -6,6 +6,7 @@ export const APP_CONFIG = {
     rpcExpectedGenesisHash: '',
     rpcTimeoutMs: 7000,
     rpcRefreshMs: 60000,
+    walletIdleTimeoutMs: 15 * 60 * 1000,
     currency: 'USD',
     maxTransferRows: 100,
     maxCsvBytes: 100000,

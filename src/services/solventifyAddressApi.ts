@@ -60,8 +60,8 @@ export function apiBase(raw: string): URL {
   try { url = new URL(raw) } catch { throw new SyncError('Configure VITE_API_URL first') }
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
   if (!(url.protocol === 'https:' || (local && url.protocol === 'http:')) ||
-      url.username || url.password || url.search || url.hash ||
-      url.pathname.replace(/\/$/, '') !== '/api/v1') {
+    url.username || url.password || url.search || url.hash ||
+    url.pathname.replace(/\/$/, '') !== '/api/v1') {
     throw new SyncError('The API URL must use HTTPS (or local HTTP) and end in /api/v1')
   }
   return url
@@ -70,14 +70,15 @@ export function apiBase(raw: string): URL {
 export function validateChallenge(raw: unknown, wallet: string, frontendOrigin: string, apiOrigin: string, now = Date.now()) {
   const data = object(raw)
   if (!isUuid(data.challengeId) || typeof data.message !== 'string' ||
-      typeof data.expiresAt !== 'string' || data.message.length > 2048) {
+    typeof data.expiresAt !== 'string' || data.message.length > 2048) {
     throw new SyncError('Invalid wallet authentication challenge')
   }
   const lines = data.message.split('\n')
+  // Authentication message must match the Laravel contract exactly
   const fixed = [
     'Solventify Address Book — Wallet Authentication',
-    'Sign this message only to access your optional encrypted remote backup',
-    'This is not a blockchain transaction and does not authorize token transfers',
+    'Sign this message only to access your optional encrypted remote backup.',
+    'This is not a blockchain transaction and does not authorize token transfers.',
     '',
     'Wallet: ' + wallet,
     'Application: ' + frontendOrigin,
@@ -88,12 +89,12 @@ export function validateChallenge(raw: unknown, wallet: string, frontendOrigin: 
   const issuedAt = Date.parse(lines[10]?.slice('Issued at: '.length) ?? '')
   const expiresAt = Date.parse(data.expiresAt)
   if (lines.length !== 12 || !fixed.every((line, i) => lines[i] === line) ||
-      !/^Nonce: [a-f0-9]{64}$/.test(lines[9] ?? '') ||
-      !lines[10]?.startsWith('Issued at: ') ||
-      lines[11] !== 'Expires at: ' + data.expiresAt ||
-      !Number.isFinite(issuedAt) || !Number.isFinite(expiresAt) ||
-      issuedAt > now + 60_000 || expiresAt <= now || expiresAt <= issuedAt ||
-      expiresAt - issuedAt > 180_000) {
+    !/^Nonce: [a-f0-9]{64}$/.test(lines[9] ?? '') ||
+    !lines[10]?.startsWith('Issued at: ') ||
+    lines[11] !== 'Expires at: ' + data.expiresAt ||
+    !Number.isFinite(issuedAt) || !Number.isFinite(expiresAt) ||
+    issuedAt > now + 60_000 || expiresAt <= now || expiresAt <= issuedAt ||
+    expiresAt - issuedAt > 180_000) {
     throw new SyncError('The signing message does not match this Solventify session', 0, 'SIGNING_SESSION_MISMATCH')
   }
   return { challengeId: data.challengeId, message: data.message, expiresAt }
@@ -164,9 +165,9 @@ export class AddressBookApi {
     }, false)).data)
     // Retain the token temporarily so a failed account check can still revoke it.
     if (typeof verified.accessToken === 'string' && verified.accessToken.length > 0 &&
-        verified.accessToken.length < 512 && !/\s/.test(verified.accessToken)) this.token = verified.accessToken
+      verified.accessToken.length < 512 && !/\s/.test(verified.accessToken)) this.token = verified.accessToken
     if (!this.token || verified.wallet !== this.signer.address || verified.tokenType !== 'Bearer' ||
-        typeof verified.expiresAt !== 'string' || !(Date.parse(verified.expiresAt) > Date.now())) {
+      typeof verified.expiresAt !== 'string' || !(Date.parse(verified.expiresAt) > Date.now())) {
       throw new SyncError('Invalid wallet authentication response')
     }
     await this.signer.assertCurrent()
@@ -183,7 +184,7 @@ export class AddressBookApi {
       return { exists: false, revision: data.revision }
     }
     if (data.schemaVersion !== 1 || typeof data.updatedAt !== 'string' ||
-        !Number.isFinite(Date.parse(data.updatedAt)) || !Array.isArray(data.addresses) || data.addresses.length > 1000) {
+      !Number.isFinite(Date.parse(data.updatedAt)) || !Array.isArray(data.addresses) || data.addresses.length > 1000) {
       throw new SyncError('Unsupported backup format')
     }
     return { exists: true, revision: data.revision, book: data as unknown as RemoteBook }
@@ -196,7 +197,7 @@ export class AddressBookApi {
       schemaVersion: 1, baseRevision, addresses,
     }, true, [200, 201])).data)
     if (!isRevision(data.revision) || data.revision !== baseRevision + 1 || data.schemaVersion !== 1 ||
-        data.count !== addresses.length) throw new SyncError('Unexpected synchronization response')
+      data.count !== addresses.length) throw new SyncError('Unexpected synchronization response')
     return data.revision
   }
 
